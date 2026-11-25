@@ -1,0 +1,19 @@
+[package]
+name = "rollupzip"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Mergeable deterministic quantile sketches with explicit rank bounds"
+
+[lib]
+name = "rollupzip"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rollupzip"
+path = "src/bin/rollupzip.rs"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+

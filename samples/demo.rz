@@ -1,0 +1,19 @@
+# Heterogeneous capacities, category filtering and exact comparison.
+CREATE west-a 1 32 1 region=west class=latency
+ADD west-a 1 -9,-5,-1,0,0,0,4,8,13,21
+SEAL west-a 1
+PUBLISH west-a 1
+CREATE west-b 1 16 4 region=west class=latency
+ADD west-b 1 80,81,82,83,84,85,86,87,88,89
+SEAL west-b 1
+PUBLISH west-b 1
+CREATE east 1 64 2 region=east class=latency
+ADD east 1 1000,1001,1002,1003,1004,1005
+SEAL east 1
+PUBLISH east 1
+QUANTILE 0.5 region=west class=latency
+CDF 85 region=west class=latency
+COMPARE QUANTILE 0.5 region=west class=latency
+COMPARE CDF 85 region=west class=latency
+ROLLUP BALANCED west-a 1 west-b 1 east 1
+QUIT
