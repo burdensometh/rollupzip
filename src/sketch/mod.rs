@@ -83,8 +83,19 @@ impl Sketch {
         self.count == 0
     }
 
+    /// Clamped rank-error bound used when emitting query intervals.  Use
+    /// [`Sketch::raw_rank_error`] for the full accumulated budget, which is the
+    /// quantity that must never shrink across a merge.
     pub fn rank_error(&self) -> u64 {
         self.rank_error.min(self.count)
+    }
+
+    /// Full accumulated rank-error budget without clamping to the population.
+    /// Every compaction contributes `pairs * 2^level` and every merge adds both
+    /// child budgets before contributing its own compactions, so a parent's raw
+    /// error is always at least the sum of the actual child contributions.
+    pub fn raw_rank_error(&self) -> u64 {
+        self.rank_error
     }
 
     pub fn retained_len(&self) -> usize {
@@ -209,15 +220,51 @@ impl Sketch {
         self.compact_from(0)
     }
 
-    /// Merge two sketches at the least precise capacity.  The child sketches
-    /// are never mutated and their accumulated error remains in the result.
+    /// Merge two sketches at the least precise of their own capacities.
     pub fn merge(&self, other: &Self) -> Result<Self> {
-        let target_k = self.k.min(other.k);
+        self.merge_at(self.k.min(other.k), other)
+    }
+
+    /// Merge two sketches at an externally negotiated capacity, which may be
+    /// lower than either child's own k when another tenant elsewhere in the
+    /// tree dictates the global floor.  The child sketches are never mutated.
+    /// The result's raw rank-error budget is at least the sum of the two child
+    /// budgets (their actual accumulated contribution), plus whatever the
+    /// downsampling and merge compactions add on top.
+    pub fn merge_at(&self, target_k: usize, other: &Self) -> Result<Self> {
+        validate_k(target_k)?;
+        if target_k > self.k || target_k > other.k {
+            return Err(Error::InvalidInput(format!(
+                "merge capacity {target_k} exceeds a child capacity ({}, {})",
+                self.k, other.k
+            )));
+        }
+        let child_contribution = self
+            .rank_error
+            .checked_add(other.rank_error)
+            .ok_or(Error::Overflow("merged rank error"))?;
+        let expected_count = self
+            .count
+            .checked_add(other.count)
+            .ok_or(Error::Overflow("merged row count"))?;
         let mut left = self.clone();
         let mut right = other.clone();
         left.downsample(target_k)?;
         right.downsample(target_k)?;
         left.absorb_same_capacity(&right)?;
+        // Postcondition: downsampling only adds error, absorb adds both raw
+        // budgets before its own compactions, so this can only fail on a bug.
+        if left.rank_error < child_contribution {
+            return Err(Error::StateConflict(format!(
+                "merge lost rank-error budget: parent {} below child contributions {child_contribution}",
+                left.rank_error
+            )));
+        }
+        if left.count != expected_count {
+            return Err(Error::StateConflict(
+                "merge did not conserve the input row count".into(),
+            ));
+        }
         Ok(left)
     }
 
@@ -339,8 +386,24 @@ impl Sketch {
                 "retained weights represent {represented} rows, header declares {count}"
             )));
         }
-        if rank_error > count.saturating_mul(MAX_LEVELS as u64) {
+        // The raw error budget is an unclamped accumulator: a single sketch
+        // stays near `count * levels`, but a rollup of many independently
+        // compacted tenants can hold many times that, so no tight bound can be
+        // reconstructed from the final state alone.  Reject only structurally
+        // impossible values; envelope corruption is caught by the checksum
+        // before this constructor runs.
+        if rank_error > u64::MAX / 2 {
             return Err(Error::CorruptData("implausible rank error".into()));
+        }
+        for (level, epochs) in compactions.iter().enumerate() {
+            // Every recorded epoch charged at least one level weight, so the
+            // raw budget can never be below the epoch floor.
+            let floor = level_weight(level)?.saturating_mul(*epochs);
+            if rank_error < floor {
+                return Err(Error::CorruptData(format!(
+                    "rank error {rank_error} below compaction epoch floor {floor}"
+                )));
+            }
         }
         Ok(Self {
             k,
@@ -413,6 +476,44 @@ mod tests {
         assert_eq!(merged.k(), 16);
         assert_eq!(merged.count(), 2_000);
         assert!(merged.quantile(0.5).unwrap().value > 700);
+    }
+
+    #[test]
+    fn merge_at_forces_global_floor_below_both_children() {
+        let left = Sketch::from_values(64, 0..2_000).unwrap();
+        let right = Sketch::from_values(32, 2_000..4_000).unwrap();
+        let merged = left.merge_at(8, &right).unwrap();
+        assert_eq!(merged.k(), 8);
+        assert_eq!(merged.count(), 4_000);
+        let represented: u64 = merged.weighted_samples().unwrap().iter().map(|s| s.1).sum();
+        assert_eq!(represented, 4_000);
+        // A capacity above either child is rejected, never silently upgraded.
+        assert!(left.merge_at(128, &right).is_err());
+    }
+
+    #[test]
+    fn merge_raw_error_covers_child_contributions() {
+        let left = Sketch::from_values(8, 0..3_000).unwrap();
+        let right = Sketch::from_values(16, 3_000..6_000).unwrap();
+        let child_sum = left.raw_rank_error() + right.raw_rank_error();
+        let merged = left.merge(&right).unwrap();
+        assert!(merged.raw_rank_error() >= child_sum);
+        // Children are untouched.
+        assert_eq!(left.count(), 3_000);
+        assert_eq!(right.count(), 3_000);
+    }
+
+    #[test]
+    fn raw_budget_is_distinct_from_clamped_query_bound() {
+        let sketches: Vec<_> = (0..20)
+            .map(|i| Sketch::from_values(8, (i * 500)..(i * 500 + 500)).unwrap())
+            .collect();
+        let mut folded = sketches[0].clone();
+        for next in &sketches[1..] {
+            folded = folded.merge(next).unwrap();
+        }
+        assert!(folded.raw_rank_error() > folded.count());
+        assert_eq!(folded.rank_error(), folded.count());
     }
 
     #[test]

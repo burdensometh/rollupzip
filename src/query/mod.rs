@@ -95,6 +95,9 @@ pub struct QuantileReceipt {
     pub weighted_population: u64,
     pub weighted_rank_error: u64,
     pub retained_samples: usize,
+    /// Smallest source capacity: the effective precision of the composition,
+    /// since the least precise input bounds the whole result.
+    pub effective_k: usize,
     pub catalog_revision: u64,
     pub sources: Vec<SourceReceipt>,
 }
@@ -107,6 +110,8 @@ pub struct CdfReceipt {
     pub count_high: u64,
     pub weighted_population: u64,
     pub weighted_rank_error: u64,
+    /// Smallest source capacity in the composition.
+    pub effective_k: usize,
     pub catalog_revision: u64,
     pub sources: Vec<SourceReceipt>,
 }
@@ -158,6 +163,7 @@ pub fn quantile(
         weighted_population: aggregate.population,
         weighted_rank_error: aggregate.rank_error,
         retained_samples: aggregate.samples.len(),
+        effective_k: aggregate.effective_k,
         catalog_revision: catalog.revision(),
         sources: aggregate.sources,
     }))
@@ -195,6 +201,7 @@ pub fn cdf(catalog: &Catalog, selector: &Selector, value: i64) -> Result<QueryOu
             .min(aggregate.population),
         weighted_population: aggregate.population,
         weighted_rank_error: aggregate.rank_error,
+        effective_k: aggregate.effective_k,
         catalog_revision: catalog.revision(),
         sources: aggregate.sources,
     }))
@@ -238,6 +245,7 @@ struct Aggregate {
     samples: Vec<(i64, u64)>,
     population: u64,
     rank_error: u64,
+    effective_k: usize,
     sources: Vec<SourceReceipt>,
 }
 
@@ -249,6 +257,7 @@ fn aggregate(generations: &[&Generation]) -> Result<Aggregate> {
     let mut samples = Vec::with_capacity(retained);
     let mut population = 0u64;
     let mut rank_error = 0u64;
+    let mut effective_k = usize::MAX;
     let mut sources = Vec::with_capacity(generations.len());
     for generation in generations {
         let scale = generation.weight() as u64;
@@ -283,12 +292,14 @@ fn aggregate(generations: &[&Generation]) -> Result<Aggregate> {
             rank_error: generation.sketch().rank_error(),
             k: generation.sketch().k(),
         });
+        effective_k = effective_k.min(generation.sketch().k());
     }
     samples.sort_unstable_by_key(|sample| sample.0);
     Ok(Aggregate {
         samples,
         population,
         rank_error: rank_error.min(population),
+        effective_k,
         sources,
     })
 }
@@ -350,5 +361,29 @@ mod tests {
                 catalog_revision: 0
             }
         );
+    }
+
+    #[test]
+    fn effective_k_is_the_least_precise_published_source() {
+        let mut catalog = Catalog::new();
+        publish(&mut catalog, "hi-a", 0..100, 1, "west");
+        publish(&mut catalog, "hi-b", 1_000..1_100, 1, "west");
+        let id = GenerationId::new("lo", 1).unwrap();
+        catalog.create(id.clone(), 8, Dimensions::new(), 1).unwrap();
+        catalog.ingest(&id, 5_000..5_100).unwrap();
+        catalog.seal(&id, &mut NoopCatalogObserver).unwrap();
+        catalog.publish(&id, &mut NoopCatalogObserver).unwrap();
+
+        let QueryOutcome::Value(receipt) = quantile(&catalog, &Selector::new(), 0.5).unwrap() else {
+            panic!("expected value")
+        };
+        // Test fixtures publish at k=16; the explicit k=8 source must win.
+        assert_eq!(receipt.effective_k, 8);
+        assert_eq!(receipt.sources.iter().map(|s| s.k).min(), Some(8));
+        let cdf = match cdf(&catalog, &Selector::new(), 9_999).unwrap() {
+            QueryOutcome::Value(receipt) => receipt,
+            QueryOutcome::Empty { .. } => panic!("expected value"),
+        };
+        assert_eq!(cdf.effective_k, 8);
     }
 }

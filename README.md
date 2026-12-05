@@ -30,6 +30,8 @@ QUIT
 
 Each retained sample at compactor level `L` represents `2^L` rows. Compaction adds a conservative rank-error contribution. Quantile receipts contain the target rank and a closed interval; CDF receipts contain an estimated count and a closed interval. Partition weights multiply represented rows and the corresponding error contribution. This is a deterministic bound, not a probabilistic confidence percentage.
 
+Rollups negotiate a single capacity for the whole tree: every parent adopts the minimum `k` across all participating generations, including low-precision tenants that sit behind an unpaired balanced-tree leaf. Two error figures are reported per node — `raw_error`, the unclamped accumulated budget that is never below the children's combined contribution and is preserved in sealed v2 bytes, and `error`, the population-clamped bound used by query intervals. Row counts and retained sample weights are conserved at every node under either tree shape, and canonical bytes are independent of the order inputs are listed in. Each rollup node receipt states the precision it adopted (`target_k`) and the capacities it negotiated from; query receipts expose `effective_k`, the least precise matched source.
+
 Only published generations participate in queries. Mutable and sealed generations remain invisible, superseded generations remain addressable for explicit rollups, and selectors bind the current catalog revision. A snapshot replays publication generations and verifies its checksum before becoming visible.
 
 See [docs/protocol.md](docs/protocol.md) for the complete protocol and [samples/demo.rz](samples/demo.rz) for a replayable scenario.

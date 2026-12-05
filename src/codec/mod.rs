@@ -45,7 +45,10 @@ pub fn encode_v2(sketch: &Sketch) -> Result<Vec<u8>> {
     body.u16(VERSION_V2);
     body.u32(to_u32(sketch.k(), "capacity")?);
     body.u64(sketch.count());
-    body.u64(sketch.rank_error());
+    // Persist the unclamped accumulated budget.  Query intervals clamp at read
+    // time; truncating here would let a sealed rollup silently discard the
+    // actual contributions of its child tenants.
+    body.u64(sketch.raw_rank_error());
     body.u16(to_u16(sketch.level_count(), "level count")?);
     for (index, values) in sketch.raw_levels().iter().enumerate() {
         body.u64(sketch.raw_compactions()[index]);
@@ -316,6 +319,24 @@ mod tests {
         assert_eq!(decoded.source_format, Format::V1);
         assert!(decoded.migrated);
         assert_eq!(decoded.sketch.quantile(0.5).unwrap().value, 4);
+    }
+
+    #[test]
+    fn v2_preserves_unclamped_raw_rank_error() {
+        // Folding many compacted tenants drives the raw budget above the total
+        // row count; sealing must not truncate it to the clamped query bound.
+        let mut folded = Sketch::from_values(8, 0..1_000).unwrap();
+        for index in 1..20u64 {
+            let start = (index * 1_000) as i64;
+            let next = Sketch::from_values(8, start..start + 1_000).unwrap();
+            folded = folded.merge(&next).unwrap();
+        }
+        assert!(folded.raw_rank_error() > folded.count());
+        let bytes = encode_v2(&folded).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.sketch.raw_rank_error(), folded.raw_rank_error());
+        assert_eq!(decoded.sketch.rank_error(), folded.rank_error());
+        assert_eq!(encode_v2(&decoded.sketch).unwrap(), bytes);
     }
 
     #[test]

@@ -75,9 +75,19 @@ pub struct MergeNodeReceipt {
     pub output: String,
     pub left: String,
     pub right: String,
+    /// Capacity negotiated for this node: the minimum k of its two inputs.
     pub target_k: usize,
+    /// Capacity the left input held before negotiation.
+    pub left_k: usize,
+    /// Capacity the right input held before negotiation.
+    pub right_k: usize,
     pub population: u64,
+    /// Clamped rank-error bound, as used by query intervals.
     pub rank_error: u64,
+    /// Full unclamped budget retained across the merge.
+    pub raw_rank_error: u64,
+    /// Raw budgets the two children actually contributed to this node.
+    pub child_rank_error: u64,
     pub encoded_checksum: u32,
 }
 
@@ -152,14 +162,23 @@ pub fn plan(inputs: &[MergeInput], shape: TreeShape) -> Result<MergePlan> {
     let mut ordered: Vec<_> = inputs.iter().collect();
     ordered.sort_by(|left, right| left.id.cmp(&right.id));
     let input_ids: Vec<_> = ordered.iter().map(|input| input.id.clone()).collect();
+    // The least precise participating tenant dictates every parent.  A purely
+    // local min would miss a low-k input that sits behind an unpaired leaf in a
+    // balanced tree, so the floor is computed once and threaded through every
+    // step instead of rediscovered per pair.
+    let global_min_k = ordered
+        .iter()
+        .map(|input| input.sketch.k())
+        .min()
+        .ok_or_else(|| Error::InvalidInput("a rollup needs at least two inputs".into()))?;
     let capacities: BTreeMap<String, usize> = ordered
         .iter()
         .map(|input| (input.id.stable_name(), input.sketch.k()))
         .collect();
     let plan_id = plan_identity(&input_ids, shape);
     let (steps, root) = match shape {
-        TreeShape::Balanced => balanced_steps(&input_ids, capacities)?,
-        TreeShape::LeftDeep => left_deep_steps(&input_ids, capacities)?,
+        TreeShape::Balanced => balanced_steps(&input_ids, capacities, global_min_k)?,
+        TreeShape::LeftDeep => left_deep_steps(&input_ids, capacities, global_min_k)?,
     };
     Ok(MergePlan {
         plan_id,
@@ -219,12 +238,36 @@ pub fn execute(
             .get(&step.right)
             .cloned()
             .ok_or_else(|| Error::StateConflict(format!("missing right node {}", step.right)))?;
-        let merged = left.merge(&right)?;
+        let child_rank_error = left
+            .raw_rank_error()
+            .checked_add(right.raw_rank_error())
+            .ok_or(Error::Overflow("merged rank error"))?;
+        let child_population = left
+            .count()
+            .checked_add(right.count())
+            .ok_or(Error::Overflow("merged row count"))?;
+        let merged = left.merge_at(step.target_k, &right)?;
         if merged.k() != step.target_k {
             return Err(Error::StateConflict(format!(
                 "planned capacity {} differs from executed {}",
                 step.target_k,
                 merged.k()
+            )));
+        }
+        // Tree-wide conservation and the parent/child error ordering are part
+        // of the merge contract, so they are checked while receipts exist.
+        if merged.count() != child_population {
+            return Err(Error::StateConflict(format!(
+                "node {} lost rows: parent {} vs children {child_population}",
+                step.output,
+                merged.count()
+            )));
+        }
+        if merged.raw_rank_error() < child_rank_error {
+            return Err(Error::StateConflict(format!(
+                "node {} rank error {} below child contributions {child_rank_error}",
+                step.output,
+                merged.raw_rank_error()
             )));
         }
         let encoded = encode_v2(&merged)?;
@@ -234,8 +277,12 @@ pub fn execute(
             left: step.left.clone(),
             right: step.right.clone(),
             target_k: step.target_k,
+            left_k: left.k(),
+            right_k: right.k(),
             population: merged.count(),
             rank_error: merged.rank_error(),
+            raw_rank_error: merged.raw_rank_error(),
+            child_rank_error,
             encoded_checksum: checksum,
         });
         values.insert(step.output.clone(), merged.clone());
@@ -265,6 +312,7 @@ pub fn execute(
 fn balanced_steps(
     ids: &[InputId],
     mut capacities: BTreeMap<String, usize>,
+    global_min_k: usize,
 ) -> Result<(Vec<PlanStep>, String)> {
     let mut queue: VecDeque<String> = ids.iter().map(InputId::stable_name).collect();
     let mut steps = Vec::new();
@@ -274,7 +322,10 @@ fn balanced_steps(
         while let Some(left) = queue.pop_front() {
             if let Some(right) = queue.pop_front() {
                 let output = format!("node-{ordinal:04}");
-                let target_k = capacities[&left].min(capacities[&right]);
+                // Never above the local minimum, never above the global floor.
+                let target_k = capacities[&left]
+                    .min(capacities[&right])
+                    .min(global_min_k);
                 capacities.insert(output.clone(), target_k);
                 steps.push(PlanStep {
                     ordinal,
@@ -300,6 +351,7 @@ fn balanced_steps(
 fn left_deep_steps(
     ids: &[InputId],
     mut capacities: BTreeMap<String, usize>,
+    global_min_k: usize,
 ) -> Result<(Vec<PlanStep>, String)> {
     let mut names = ids.iter().map(InputId::stable_name);
     let mut left = names
@@ -308,7 +360,9 @@ fn left_deep_steps(
     let mut steps = Vec::new();
     for (ordinal, right) in names.enumerate() {
         let output = format!("node-{ordinal:04}");
-        let target_k = capacities[&left].min(capacities[&right]);
+        let target_k = capacities[&left]
+            .min(capacities[&right])
+            .min(global_min_k);
         capacities.insert(output.clone(), target_k);
         steps.push(PlanStep {
             ordinal,
@@ -373,6 +427,65 @@ mod tests {
         assert_eq!(receipt.sketch.count(), 300);
         assert_eq!(receipt.sketch.k(), 16);
         assert_eq!(receipt.nodes.len(), 2);
+    }
+
+    #[test]
+    fn unpaired_low_k_leaf_still_sets_the_global_floor() {
+        // Five inputs: the sorted last leaf (south, k=8) sits unpaired in the
+        // first balanced round.  Every produced node must still land on k=8.
+        let inputs = vec![
+            input("alpha", 1, 64, 0..500),
+            input("bravo", 1, 64, 500..1_000),
+            input("charlie", 1, 64, 1_000..1_500),
+            input("delta", 1, 32, 1_500..2_000),
+            input("south", 1, 8, 2_000..2_500),
+        ];
+        let plan = plan(&inputs, TreeShape::Balanced).unwrap();
+        assert!(plan.steps.iter().all(|step| step.target_k == 8));
+        let receipt = execute(&plan, &inputs, &mut NoopObserver).unwrap();
+        assert_eq!(receipt.sketch.k(), 8);
+        assert_eq!(receipt.sketch.count(), 2_500);
+        let represented: u64 = receipt
+            .sketch
+            .weighted_samples()
+            .unwrap()
+            .iter()
+            .map(|sample| sample.1)
+            .sum();
+        assert_eq!(represented, 2_500);
+        for node in &receipt.nodes {
+            assert_eq!(node.target_k, 8);
+            assert!(node.raw_rank_error >= node.child_rank_error);
+        }
+    }
+
+    #[test]
+    fn shuffled_inputs_produce_identical_plans_and_bytes() {
+        let inputs = vec![
+            input("a", 1, 32, 0..800),
+            input("b", 1, 16, 800..1_600),
+            input("c", 1, 64, 1_600..2_400),
+            input("d", 1, 8, 2_400..3_200),
+        ];
+        let mut reversed = inputs.clone();
+        reversed.reverse();
+        for shape in [TreeShape::Balanced, TreeShape::LeftDeep] {
+            let first = {
+                let plan = plan(&inputs, shape).unwrap();
+                execute(&plan, &inputs, &mut NoopObserver).unwrap()
+            };
+            let second = {
+                let plan = plan(&reversed, shape).unwrap();
+                execute(&plan, &reversed, &mut NoopObserver).unwrap()
+            };
+            assert_eq!(first.plan_id, second.plan_id);
+            assert_eq!(first.tree_fingerprint, second.tree_fingerprint);
+            assert_eq!(first.nodes, second.nodes);
+            assert_eq!(
+                crate::codec::encode_v2(&first.sketch).unwrap(),
+                crate::codec::encode_v2(&second.sketch).unwrap()
+            );
+        }
     }
 
     #[test]

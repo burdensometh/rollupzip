@@ -155,14 +155,15 @@ fn command_quantile(engine: &Engine, fields: &[String]) -> Result<String> {
             empty_reason(reason)
         )),
         QueryOutcome::Value(receipt) => Ok(format!(
-            "action=quantile outcome=value value={} target_rank={} rank={}..{} population={} error={} sources={} revision={}",
+            "action=quantile outcome=value value={} target_rank={} rank={}..{} population={} error={} effective_k={} sources={} revision={}",
             receipt.value,
             receipt.target_rank,
             receipt.rank_low,
             receipt.rank_high,
             receipt.weighted_population,
             receipt.weighted_rank_error,
-            receipt.sources.iter().map(|source| source.id.display()).collect::<Vec<_>>().join(","),
+            receipt.effective_k,
+            format_sources(&receipt.sources),
             receipt.catalog_revision
         )),
     }
@@ -180,13 +181,14 @@ fn command_cdf(engine: &Engine, fields: &[String]) -> Result<String> {
             empty_reason(reason)
         )),
         QueryOutcome::Value(receipt) => Ok(format!(
-            "action=cdf outcome=value count={} interval={}..{} population={} error={} sources={} revision={}",
+            "action=cdf outcome=value count={} interval={}..{} population={} error={} effective_k={} sources={} revision={}",
             receipt.estimated_count,
             receipt.count_low,
             receipt.count_high,
             receipt.weighted_population,
             receipt.weighted_rank_error,
-            receipt.sources.iter().map(|source| source.id.display()).collect::<Vec<_>>().join(","),
+            receipt.effective_k,
+            format_sources(&receipt.sources),
             receipt.catalog_revision
         )),
     }
@@ -248,8 +250,26 @@ fn command_rollup(engine: &Engine, fields: &[String]) -> Result<String> {
         ids.push(parse_id(&pair[0], &pair[1])?);
     }
     let receipt = engine.rollup(&ids, shape)?;
+    let nodes = receipt
+        .nodes
+        .iter()
+        .map(|node| {
+            format!(
+                "{}:k={}(from {},{}) rows={} error={} raw_error={} child_error={}",
+                node.output,
+                node.target_k,
+                node.left_k,
+                node.right_k,
+                node.population,
+                node.rank_error,
+                node.raw_rank_error,
+                node.child_rank_error
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
     Ok(format!(
-        "action=rollup plan={} root={} tree={} inputs={} k={} rows={} error={} nodes={}",
+        "action=rollup plan={} root={} tree={} inputs={} k={} rows={} error={} raw_error={} nodes={} node_detail=\"{}\"",
         receipt.plan_id,
         receipt.root,
         receipt.tree_fingerprint,
@@ -262,7 +282,9 @@ fn command_rollup(engine: &Engine, fields: &[String]) -> Result<String> {
         receipt.sketch.k(),
         receipt.sketch.count(),
         receipt.sketch.rank_error(),
-        receipt.nodes.len()
+        receipt.sketch.raw_rank_error(),
+        receipt.nodes.len(),
+        nodes
     ))
 }
 
@@ -430,6 +452,14 @@ fn format_pairs(pairs: &Dimensions) -> String {
             .collect::<Vec<_>>()
             .join(",")
     }
+}
+
+fn format_sources(sources: &[rollupzip::query::SourceReceipt]) -> String {
+    sources
+        .iter()
+        .map(|source| format!("{}:k={}:w={}", source.id.display(), source.k, source.partition_weight))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn quote(value: &str) -> String {
