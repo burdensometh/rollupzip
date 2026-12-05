@@ -1,9 +1,10 @@
-# Heterogeneous capacities, category filtering and exact comparison.
+# Heterogeneous capacities, category filtering, exact comparison and a
+# materialized rollup partition with leaf provenance.
 CREATE west-a 1 32 1 region=west class=latency
 ADD west-a 1 -9,-5,-1,0,0,0,4,8,13,21
 SEAL west-a 1
 PUBLISH west-a 1
-CREATE west-b 1 16 4 region=west class=latency
+CREATE west-b 1 16 1 region=west class=latency
 ADD west-b 1 80,81,82,83,84,85,86,87,88,89
 SEAL west-b 1
 PUBLISH west-b 1
@@ -16,4 +17,20 @@ CDF 85 region=west class=latency
 COMPARE QUANTILE 0.5 region=west class=latency
 COMPARE CDF 85 region=west class=latency
 ROLLUP BALANCED west-a 1 west-b 1 east 1
+# Materialize the two western leaves into one queryable root.  The inputs
+# share weight 1, so the root reproduces their exact weighted population.
+MATERIALIZE BALANCED west-roll 1 west-a 1 west-b 1 region=west class=latency
+INSPECT west-roll 1
+# The selector matches the root plus both leaves.  The leaves are contained in
+# the root's provenance, so they are dropped and each raw generation is counted
+# exactly once through the root.
+QUANTILE 0.5 region=west class=latency
+COMPARE QUANTILE 0.5 region=west class=latency
+# No selector: root, both western leaves and east match.  The plan keeps the
+# root and east, covering every raw generation once.
+QUANTILE 0.5
+COMPARE CDF 1000
+SNAPSHOT snapshot-demo.rzs
+OPEN snapshot-demo.rzs
+INSPECT west-roll 1
 QUIT

@@ -61,10 +61,11 @@ fn dispatch(engine: &mut Engine, line: &str) -> Result<String> {
         "CDF" => command_cdf(engine, &fields[1..]),
         "COMPARE" => command_compare(engine, &fields[1..]),
         "ROLLUP" => command_rollup(engine, &fields[1..]),
+        "MATERIALIZE" => command_materialize(engine, &fields[1..]),
         "SNAPSHOT" => command_snapshot(engine, &fields[1..]),
         "OPEN" => command_open(engine, &fields[1..]),
         "INSPECT" => command_inspect(engine, &fields[1..]),
-        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,QUANTILE,CDF,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
+        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,QUANTILE,CDF,COMPARE,ROLLUP,MATERIALIZE,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
         other => Err(Error::InvalidInput(format!("unknown command {other}"))),
     }
 }
@@ -266,6 +267,49 @@ fn command_rollup(engine: &Engine, fields: &[String]) -> Result<String> {
     ))
 }
 
+fn command_materialize(engine: &mut Engine, fields: &[String]) -> Result<String> {
+    // MATERIALIZE BALANCED|LEFT root partition gen [partition gen ...] [key=value ...]
+    if fields.len() < 4 {
+        return Err(Error::InvalidInput(
+            "MATERIALIZE requires BALANCED|LEFT root-partition root-generation leaf [leaf ...] [key=value ...]".into(),
+        ));
+    }
+    let shape = match fields[0].to_ascii_uppercase().as_str() {
+        "BALANCED" => TreeShape::Balanced,
+        "LEFT" | "LEFT-DEEP" => TreeShape::LeftDeep,
+        other => return Err(Error::InvalidInput(format!("unknown tree shape {other}"))),
+    };
+    let root = parse_id(&fields[1], &fields[2])?;
+    let mut cursor = 3usize;
+    let mut leaf_ids = Vec::new();
+    while cursor + 1 < fields.len() && fields[cursor].contains('=') == false {
+        leaf_ids.push(parse_id(&fields[cursor], &fields[cursor + 1])?);
+        cursor += 2;
+    }
+    if leaf_ids.len() < 2 {
+        return Err(Error::InvalidInput(
+            "MATERIALIZE requires at least two leaf generations".into(),
+        ));
+    }
+    let dimensions = parse_pairs(&fields[cursor..])?;
+    let receipt = engine.materialize(root.clone(), &leaf_ids, shape, dimensions)?;
+    Ok(format!(
+        "action=materialize id={} revision={} tree={} leaves={} rows={} weight={} bytes={}",
+        receipt.root.display(),
+        receipt.materialized_revision,
+        receipt.tree_fingerprint,
+        receipt
+            .leaves
+            .iter()
+            .map(|leaf| leaf.id.display())
+            .collect::<Vec<_>>()
+            .join(","),
+        receipt.rows,
+        receipt.weight,
+        receipt.encoded_len
+    ))
+}
+
 fn command_snapshot(engine: &Engine, fields: &[String]) -> Result<String> {
     if fields.len() != 1 {
         return Err(Error::InvalidInput("SNAPSHOT requires a path".into()));
@@ -307,8 +351,22 @@ fn command_inspect(engine: &Engine, fields: &[String]) -> Result<String> {
         .map(|level| format!("{}:{}:{}", level.level, level.retained, level.compactions))
         .collect::<Vec<_>>()
         .join(",");
+    let provenance = match engine.catalog().materialization(&id) {
+        Some(materialization) => format!(
+            "materialized=true revision={} tree={} leaves={}",
+            materialization.materialized_revision,
+            materialization.tree_fingerprint,
+            materialization
+                .leaves
+                .iter()
+                .map(|leaf| leaf.id.display())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        None => "materialized=false".into(),
+    };
     Ok(format!(
-        "action=inspect id={} state={:?} rows={} k={} error={} retained={} levels={} dimensions={}",
+        "action=inspect id={} state={:?} rows={} k={} error={} retained={} levels={} dimensions={} {}",
         id.display(),
         generation.state(),
         generation.sketch().count(),
@@ -316,7 +374,8 @@ fn command_inspect(engine: &Engine, fields: &[String]) -> Result<String> {
         generation.sketch().rank_error(),
         generation.sketch().retained_len(),
         levels,
-        format_pairs(generation.dimensions())
+        format_pairs(generation.dimensions()),
+        provenance
     ))
 }
 
@@ -471,6 +530,8 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Overflow(_) => "overflow",
         Error::Interrupted(_) => "interrupted",
         Error::Io(_) => "io",
+        Error::OverlappingSources(_) => "overlapping-sources",
+        Error::StaleMaterialization(_) => "stale-materialization",
     }
 }
 

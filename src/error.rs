@@ -15,6 +15,15 @@ pub enum Error {
     Overflow(&'static str),
     Interrupted(String),
     Io(String),
+    /// A query matched both a materialized partition and one (or more) of its
+    /// underlying raw generations without a provable disjoint covering.  The
+    /// store refuses to guess because counting either side would double-count
+    /// at least one raw generation.
+    OverlappingSources(String),
+    /// A materialized partition was built against an older catalog revision and
+    /// at least one of its leaves has since been superseded.  It remains valid
+    /// inside a snapshot taken at its original revision, never at the head.
+    StaleMaterialization(String),
 }
 
 impl Display for Error {
@@ -30,6 +39,8 @@ impl Display for Error {
             Self::Overflow(v) => write!(f, "numeric overflow: {v}"),
             Self::Interrupted(v) => write!(f, "operation interrupted: {v}"),
             Self::Io(v) => write!(f, "I/O error: {v}"),
+            Self::OverlappingSources(v) => write!(f, "overlapping sources: {v}"),
+            Self::StaleMaterialization(v) => write!(f, "stale materialization: {v}"),
         }
     }
 }
