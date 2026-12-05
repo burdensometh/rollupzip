@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod codec;
+pub mod correction;
 pub mod error;
 pub mod merge;
 pub mod query;

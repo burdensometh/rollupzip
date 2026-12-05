@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 use rollupzip::catalog::{Dimensions, GenerationId};
+use rollupzip::correction::{CorrectionItem, ObservationRemoval};
 use rollupzip::merge::TreeShape;
 use rollupzip::query::{EmptyReason, QueryOutcome, Selector};
 use rollupzip::reference::ContractStatus;
@@ -57,6 +58,7 @@ fn dispatch(engine: &mut Engine, line: &str) -> Result<String> {
         "ADD" => command_add(engine, &fields[1..]),
         "SEAL" => command_seal(engine, &fields[1..]),
         "PUBLISH" => command_publish(engine, &fields[1..]),
+        "CORRECT" => command_correct(engine, &fields[1..]),
         "QUANTILE" => command_quantile(engine, &fields[1..]),
         "CDF" => command_cdf(engine, &fields[1..]),
         "COMPARE" => command_compare(engine, &fields[1..]),
@@ -64,7 +66,7 @@ fn dispatch(engine: &mut Engine, line: &str) -> Result<String> {
         "SNAPSHOT" => command_snapshot(engine, &fields[1..]),
         "OPEN" => command_open(engine, &fields[1..]),
         "INSPECT" => command_inspect(engine, &fields[1..]),
-        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,QUANTILE,CDF,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
+        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,CORRECT,QUANTILE,CDF,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
         other => Err(Error::InvalidInput(format!("unknown command {other}"))),
     }
 }
@@ -138,6 +140,51 @@ fn command_publish(engine: &mut Engine, fields: &[String]) -> Result<String> {
         receipt.rows,
         receipt.weight,
         receipt.encoded_len
+    ))
+}
+
+fn command_correct(engine: &mut Engine, fields: &[String]) -> Result<String> {
+    // Each partition is four tokens:
+    //   partition generation removals inserts
+    // where removals is value:count pairs (or "none") and inserts is a
+    // comma-separated value list (or "none").
+    if fields.is_empty() || fields.len() % 4 != 0 {
+        return Err(Error::InvalidInput(
+            "CORRECT requires groups of: partition generation removals inserts".into(),
+        ));
+    }
+    let mut items = Vec::with_capacity(fields.len() / 4);
+    for group in fields.chunks_exact(4) {
+        let generation = parse_u64(&group[1], "generation")?;
+        let removals = parse_removals(&group[2])?;
+        let inserts = parse_optional_values(&group[3])?;
+        items.push(CorrectionItem::new(
+            group[0].clone(),
+            generation,
+            removals,
+            inserts,
+        ));
+    }
+    let receipt = engine.correct(&items)?;
+    let partitions = receipt
+        .partitions
+        .iter()
+        .map(|partition| {
+            format!(
+                "{}:{}->{}:removed={}:inserted={}:rows={}",
+                partition.partition,
+                partition.source_generation,
+                partition.new_id.generation,
+                partition.removed_rows,
+                partition.inserted_rows,
+                partition.rows
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "action=correct partitions={} revision={}",
+        partitions, receipt.revision
     ))
 }
 
@@ -360,6 +407,32 @@ fn parse_values(field: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
+fn parse_optional_values(field: &str) -> Result<Vec<i64>> {
+    if field == "none" || field == "-" {
+        Ok(Vec::new())
+    } else {
+        parse_values(field)
+    }
+}
+
+fn parse_removals(field: &str) -> Result<Vec<ObservationRemoval>> {
+    if field == "none" || field == "-" {
+        return Ok(Vec::new());
+    }
+    field
+        .split(',')
+        .map(|entry| {
+            let (value, count) = entry.split_once(':').ok_or_else(|| {
+                Error::InvalidInput(format!("removal entry must be value:count, got {entry:?}"))
+            })?;
+            ObservationRemoval::new(
+                parse_i64(value, "removal value")?,
+                parse_u64(count, "removal count")?,
+            )
+        })
+        .collect()
+}
+
 fn parse_u64(value: &str, label: &str) -> Result<u64> {
     value
         .parse()
@@ -495,5 +568,41 @@ mod tests {
         dispatch(&mut engine, "PUBLISH west 1").unwrap();
         let output = dispatch(&mut engine, "COMPARE QUANTILE 0.5 region=west").unwrap();
         assert!(output.contains("status=satisfied"));
+    }
+
+    #[test]
+    fn correct_command_republishes_new_generation_atomically() {
+        let mut engine = Engine::new();
+        dispatch(&mut engine, "CREATE west 1 16 2 region=west").unwrap();
+        dispatch(&mut engine, "ADD west 1 1,1,2,3,5,8").unwrap();
+        dispatch(&mut engine, "SEAL west 1").unwrap();
+        dispatch(&mut engine, "PUBLISH west 1").unwrap();
+        dispatch(&mut engine, "CREATE east 1 16 1 region=east").unwrap();
+        dispatch(&mut engine, "ADD east 1 100,101,102").unwrap();
+        dispatch(&mut engine, "SEAL east 1").unwrap();
+        dispatch(&mut engine, "PUBLISH east 1").unwrap();
+
+        let output = dispatch(&mut engine, "CORRECT west 1 1:2 30,31 east 1 102:1 none").unwrap();
+        assert!(output.contains("action=correct"));
+        assert!(output.contains("west:1->2"));
+        assert!(output.contains("east:1->2"));
+
+        let inspect = dispatch(&mut engine, "INSPECT west 2").unwrap();
+        assert!(inspect.contains("state=Published"));
+        assert!(inspect.contains("rows=6"));
+        let old = dispatch(&mut engine, "INSPECT west 1").unwrap();
+        assert!(old.contains("state=Superseded"));
+
+        // Overdrawn multiset rejects the batch and changes nothing.
+        let error = dispatch(&mut engine, "CORRECT west 2 1:9 none").unwrap_err();
+        assert!(matches!(error, rollupzip::Error::StateConflict(_)));
+        assert!(dispatch(&mut engine, "INSPECT west 3").is_err());
+
+        // A stale source generation is rejected even if the partition exists.
+        let stale = dispatch(&mut engine, "CORRECT west 1 none 7").unwrap_err();
+        assert!(matches!(stale, rollupzip::Error::StateConflict(_)));
+
+        let comparison = dispatch(&mut engine, "COMPARE QUANTILE 0.5").unwrap();
+        assert!(comparison.contains("status=satisfied"));
     }
 }

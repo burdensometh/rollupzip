@@ -8,6 +8,7 @@ use crate::catalog::{
     Catalog, Dimensions, GenerationId, GenerationState, NoopCatalogObserver, PublishReceipt,
 };
 use crate::codec::crc32;
+use crate::correction::{self, CorrectionItem, CorrectionReceipt, PartitionCorrectionReceipt};
 use crate::error::{Error, Result};
 use crate::merge::{self, MergeReceipt, NoopObserver, TreeShape};
 use crate::query::{self, QueryOutcome, Selector};
@@ -140,6 +141,168 @@ impl Engine {
         self.catalog = catalog;
         self.reference = reference;
         Ok(receipt)
+    }
+
+    /// Apply an atomic batch correction and republish every affected partition
+    /// under a new generation.
+    ///
+    /// The whole request is validated against live state before any mutation:
+    /// every partition must exist, its current published generation must still
+    /// be the generation the correction names, and every multiset removal must
+    /// be fully covered by the exact reference population.  Only then are the
+    /// sketch and the exact store rebuilt together; a failure at any point
+    /// discards the cloned state and leaves this engine unchanged.
+    pub fn correct(&mut self, items: &[CorrectionItem]) -> Result<CorrectionReceipt> {
+        if items.is_empty() {
+            return Err(Error::InvalidInput(
+                "correction batch must name at least one partition".into(),
+            ));
+        }
+
+        // Phase 1: full pre-flight validation on immutable live state.  Keeping
+        // this phase side-effect free is what makes the batch all-or-nothing.
+        struct PlannedCorrection {
+            source_id: GenerationId,
+            new_id: GenerationId,
+            corrected_values: Vec<i64>,
+            k: usize,
+            dimensions: Dimensions,
+            weight: u32,
+            removed_rows: u64,
+            inserted_rows: u64,
+        }
+
+        let mut plans: Vec<PlannedCorrection> = Vec::with_capacity(items.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for item in items {
+            let partition_id = GenerationId::new(item.partition.clone(), item.expected_generation)?;
+            if !seen.insert(partition_id.clone()) {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate correction for {}",
+                    partition_id.display()
+                )));
+            }
+            if item.is_noop() {
+                return Err(Error::InvalidInput(format!(
+                    "correction for {} neither removes nor inserts rows",
+                    partition_id.display()
+                )));
+            }
+
+            let current = self
+                .catalog
+                .current(&item.partition)
+                .ok_or_else(|| Error::NotFound(format!("partition {}", item.partition)))?;
+            if current.id().generation != item.expected_generation {
+                return Err(Error::StateConflict(format!(
+                    "partition {} current generation {} no longer matches correction source {}",
+                    item.partition,
+                    current.id().generation,
+                    item.expected_generation
+                )));
+            }
+
+            let exact_values = self
+                .reference
+                .values_of(&partition_id)
+                .ok_or_else(|| Error::NotFound(format!("exact {}", partition_id.display())))?;
+            correction::ensure_removable(exact_values, &item.removals)?;
+
+            let removed_rows: u64 = item.removals.iter().try_fold(0u64, |sum, removal| {
+                sum.checked_add(removal.count)
+                    .ok_or(Error::Overflow("removed row count"))
+            })?;
+            let inserted_rows = u64::try_from(item.inserts.len())
+                .map_err(|_| Error::Overflow("inserted row count"))?;
+            let new_count = current
+                .sketch()
+                .count()
+                .checked_sub(removed_rows)
+                .ok_or(Error::Overflow("corrected row count"))?
+                .checked_add(inserted_rows)
+                .ok_or(Error::Overflow("corrected row count"))?;
+            // A generation must stay representable by compactor level weights
+            // (each retained item stands in for a positive number of rows).
+            if new_count > i64::MAX as u64 {
+                return Err(Error::Overflow("corrected row count"));
+            }
+
+            let highest = self
+                .catalog
+                .all_generations()
+                .filter(|generation| generation.id().partition == item.partition)
+                .map(|generation| generation.id().generation)
+                .max()
+                .unwrap_or(0);
+            let new_generation = highest
+                .checked_add(1)
+                .ok_or(Error::Overflow("generation number"))?;
+            let new_id = GenerationId::new(item.partition.clone(), new_generation)?;
+
+            let corrected_values =
+                correction::apply_correction(exact_values, &item.removals, &item.inserts)?;
+            debug_assert_eq!(corrected_values.len() as u64, new_count);
+
+            plans.push(PlannedCorrection {
+                source_id: partition_id,
+                new_id,
+                corrected_values,
+                k: current.sketch().k(),
+                dimensions: current.dimensions().clone(),
+                weight: current.weight(),
+                removed_rows,
+                inserted_rows,
+            });
+        }
+
+        // Phase 2: rebuild on clones.  Any error here is returned before the
+        // cloned stores replace the live ones, so a partial correction is
+        // never observable.
+        let mut catalog = self.catalog.clone();
+        let mut reference = self.reference.clone();
+        let mut receipts = Vec::with_capacity(plans.len());
+        for plan in plans {
+            catalog.create(
+                plan.new_id.clone(),
+                plan.k,
+                plan.dimensions.clone(),
+                plan.weight,
+            )?;
+            reference.create(plan.new_id.clone(), plan.dimensions, plan.weight)?;
+
+            let sketch_rows =
+                catalog.ingest(&plan.new_id, plan.corrected_values.iter().copied())?;
+            let exact_rows =
+                reference.ingest(&plan.new_id, plan.corrected_values.iter().copied())?;
+            if sketch_rows != exact_rows || sketch_rows != plan.corrected_values.len() as u64 {
+                return Err(Error::StateConflict(
+                    "correction rebuilt divergent stores".into(),
+                ));
+            }
+
+            catalog.seal(&plan.new_id, &mut NoopCatalogObserver)?;
+            reference.seal(&plan.new_id)?;
+            catalog.publish(&plan.new_id, &mut NoopCatalogObserver)?;
+            reference.publish(&plan.new_id)?;
+
+            let rows = catalog.get(&plan.new_id).unwrap().sketch().count();
+            receipts.push(PartitionCorrectionReceipt {
+                partition: plan.new_id.partition.clone(),
+                source_generation: plan.source_id.generation,
+                new_id: plan.new_id,
+                removed_rows: plan.removed_rows,
+                inserted_rows: plan.inserted_rows,
+                rows,
+            });
+        }
+
+        let revision = catalog.revision();
+        self.catalog = catalog;
+        self.reference = reference;
+        Ok(CorrectionReceipt {
+            partitions: receipts,
+            revision,
+        })
     }
 
     pub fn quantile(
@@ -523,6 +686,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::correction::{CorrectionItem, ObservationRemoval};
 
     fn populated_engine() -> Engine {
         let mut engine = Engine::new();
@@ -582,5 +746,357 @@ mod tests {
         let receipt = engine.rollup(&ids, TreeShape::Balanced).unwrap();
         assert_eq!(receipt.sketch.count(), 400);
         assert_eq!(receipt.input_ids.len(), 2);
+    }
+
+    fn published_partition(
+        engine: &mut Engine,
+        name: &str,
+        generation: u64,
+        values: &[i64],
+        weight: u32,
+        region: &str,
+    ) {
+        let id = GenerationId::new(name, generation).unwrap();
+        let mut dimensions = Dimensions::new();
+        dimensions.insert("region".into(), region.into());
+        engine.create_partition(id, 16, dimensions, weight).unwrap();
+        engine
+            .ingest(&GenerationId::new(name, generation).unwrap(), values)
+            .unwrap();
+        engine
+            .seal(&GenerationId::new(name, generation).unwrap())
+            .unwrap();
+        engine
+            .publish(&GenerationId::new(name, generation).unwrap())
+            .unwrap();
+    }
+
+    fn two_partition_engine() -> Engine {
+        let mut engine = Engine::new();
+        published_partition(
+            &mut engine,
+            "west",
+            1,
+            &[1, 1, 2, 3, 5, 8, 13, 21],
+            2,
+            "west",
+        );
+        published_partition(&mut engine, "east", 1, &[100, 101, 102, 103], 1, "east");
+        engine
+    }
+
+    #[test]
+    fn correction_rebuilds_sketch_and_reference_under_new_generation() {
+        let mut engine = two_partition_engine();
+        let before = engine.quantile(&Selector::new(), 0.5).unwrap();
+        let QueryOutcome::Value(before) = before else {
+            panic!("expected value")
+        };
+        assert_eq!(before.weighted_population, 20);
+
+        let item = CorrectionItem::new(
+            "west",
+            1,
+            vec![ObservationRemoval::new(1, 2).unwrap()],
+            vec![30, 31],
+        );
+        let receipt = engine.correct(&[item]).unwrap();
+        assert_eq!(receipt.partitions.len(), 1);
+        let partition = &receipt.partitions[0];
+        assert_eq!(partition.source_generation, 1);
+        assert_eq!(partition.new_id, GenerationId::new("west", 2).unwrap());
+        assert_eq!(partition.removed_rows, 2);
+        assert_eq!(partition.inserted_rows, 2);
+        assert_eq!(partition.rows, 8);
+
+        // The new generation is current and published; the old one is retained
+        // and marked superseded.
+        assert_eq!(
+            engine.catalog.current("west").unwrap().id(),
+            &GenerationId::new("west", 2).unwrap()
+        );
+        assert_eq!(
+            engine
+                .catalog
+                .get(&GenerationId::new("west", 1).unwrap())
+                .unwrap()
+                .state(),
+            GenerationState::Superseded
+        );
+
+        // Exact reference matches the corrected multiset.
+        let exact = engine
+            .reference
+            .values_of(&GenerationId::new("west", 2).unwrap())
+            .unwrap();
+        assert_eq!(exact, &[2, 3, 5, 8, 13, 21, 30, 31]);
+        assert_eq!(
+            engine
+                .reference
+                .values_of(&GenerationId::new("west", 1).unwrap())
+                .unwrap(),
+            &[1, 1, 2, 3, 5, 8, 13, 21]
+        );
+
+        // Population, quantile and exact comparison stay consistent after the
+        // replacement generation takes over.
+        let QueryOutcome::Value(after) = engine.quantile(&Selector::new(), 0.5).unwrap() else {
+            panic!("expected value")
+        };
+        assert_eq!(after.weighted_population, 20);
+        let comparison = engine.compare_quantile(&Selector::new(), 0.5).unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
+    }
+
+    #[test]
+    fn batch_correction_republishes_every_partition_together() {
+        let mut engine = two_partition_engine();
+        let receipt = engine
+            .correct(&[
+                CorrectionItem::new(
+                    "west",
+                    1,
+                    vec![ObservationRemoval::new(1, 1).unwrap()],
+                    vec![99],
+                ),
+                CorrectionItem::new(
+                    "east",
+                    1,
+                    vec![ObservationRemoval::new(102, 1).unwrap()],
+                    vec![200],
+                ),
+            ])
+            .unwrap();
+        assert_eq!(receipt.partitions.len(), 2);
+        assert_eq!(engine.catalog.current("west").unwrap().id().generation, 2);
+        assert_eq!(engine.catalog.current("east").unwrap().id().generation, 2);
+        assert_eq!(
+            engine
+                .reference
+                .values_of(&GenerationId::new("west", 2).unwrap())
+                .unwrap(),
+            &[1, 2, 3, 5, 8, 13, 21, 99]
+        );
+        assert_eq!(
+            engine
+                .reference
+                .values_of(&GenerationId::new("east", 2).unwrap())
+                .unwrap(),
+            &[100, 101, 103, 200]
+        );
+        let comparison = engine.compare_quantile(&Selector::new(), 0.5).unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
+    }
+
+    #[test]
+    fn missing_partition_rejects_the_whole_batch() {
+        let mut engine = two_partition_engine();
+        let revision_before = engine.catalog.revision();
+        let result = engine.correct(&[CorrectionItem::new("ghost", 1, vec![], vec![1])]);
+        assert!(matches!(result, Err(Error::NotFound(_))));
+        assert_eq!(engine.catalog.revision(), revision_before);
+        assert!(engine
+            .catalog
+            .get(&GenerationId::new("ghost", 2).unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn stale_generation_rejects_the_whole_batch() {
+        let mut engine = two_partition_engine();
+        let revision_before = engine.catalog.revision();
+
+        // Move west to generation 2 through an ordinary republish first.
+        published_partition(&mut engine, "west", 2, &[7, 8, 9], 2, "west");
+        let result = engine.correct(&[CorrectionItem::new(
+            "west",
+            1,
+            vec![ObservationRemoval::new(7, 1).unwrap()],
+            vec![],
+        )]);
+        assert!(matches!(result, Err(Error::StateConflict(_))));
+        assert_eq!(engine.catalog.current("west").unwrap().id().generation, 2);
+        assert!(engine
+            .catalog
+            .get(&GenerationId::new("west", 3).unwrap())
+            .is_none());
+        assert!(revision_before < engine.catalog.revision());
+    }
+
+    #[test]
+    fn multiset_underflow_rejects_and_changes_nothing() {
+        let mut engine = two_partition_engine();
+        let revision_before = engine.catalog.revision();
+        let result = engine.correct(&[
+            CorrectionItem::new(
+                "west",
+                1,
+                vec![ObservationRemoval::new(1, 3).unwrap()],
+                vec![99],
+            ),
+            CorrectionItem::new("east", 1, vec![], vec![1]),
+        ]);
+        assert!(matches!(result, Err(Error::StateConflict(_))));
+        assert_eq!(engine.catalog.revision(), revision_before);
+        assert!(engine
+            .catalog
+            .get(&GenerationId::new("west", 2).unwrap())
+            .is_none());
+        assert!(engine
+            .catalog
+            .get(&GenerationId::new("east", 2).unwrap())
+            .is_none());
+        // East must not have been touched either, even though it was valid.
+        assert_eq!(
+            engine
+                .reference
+                .values_of(&GenerationId::new("east", 1).unwrap())
+                .unwrap(),
+            &[100, 101, 102, 103]
+        );
+    }
+
+    #[test]
+    fn duplicate_and_noop_corrections_are_rejected() {
+        let mut engine = two_partition_engine();
+        let duplicate = engine.correct(&[
+            CorrectionItem::new("west", 1, vec![], vec![1]),
+            CorrectionItem::new("west", 1, vec![], vec![2]),
+        ]);
+        assert!(matches!(duplicate, Err(Error::InvalidInput(_))));
+        let noop = engine.correct(&[CorrectionItem::new("west", 1, vec![], vec![])]);
+        assert!(matches!(noop, Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn corrected_generations_survive_snapshot_round_trip() {
+        let mut engine = two_partition_engine();
+        engine
+            .correct(&[CorrectionItem::new(
+                "west",
+                1,
+                vec![ObservationRemoval::new(1, 2).unwrap()],
+                vec![30, 31],
+            )])
+            .unwrap();
+        let bytes = engine.snapshot_bytes().unwrap();
+        let reopened = Engine::from_snapshot_bytes(&bytes).unwrap();
+
+        assert_eq!(
+            reopened.catalog.current("west").unwrap().id(),
+            &GenerationId::new("west", 2).unwrap()
+        );
+        assert_eq!(
+            reopened
+                .catalog
+                .get(&GenerationId::new("west", 1).unwrap())
+                .unwrap()
+                .state(),
+            GenerationState::Superseded
+        );
+        assert_eq!(
+            engine.quantile(&Selector::new(), 0.5).unwrap(),
+            reopened.quantile(&Selector::new(), 0.5).unwrap()
+        );
+        let comparison = reopened.compare_quantile(&Selector::new(), 0.5).unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
+    }
+
+    #[test]
+    fn superseded_generation_remains_addressable_for_rollups() {
+        let mut engine = two_partition_engine();
+        engine
+            .correct(&[CorrectionItem::new(
+                "west",
+                1,
+                vec![ObservationRemoval::new(1, 1).unwrap()],
+                vec![40],
+            )])
+            .unwrap();
+        // The original generation stays usable in an explicit rollup even
+        // though queries now bind generation 2.
+        let receipt = engine
+            .rollup(
+                &[
+                    GenerationId::new("west", 1).unwrap(),
+                    GenerationId::new("east", 1).unwrap(),
+                ],
+                TreeShape::Balanced,
+            )
+            .unwrap();
+        assert_eq!(receipt.sketch.count(), 12);
+    }
+
+    #[test]
+    fn correction_may_publish_an_empty_generation() {
+        let mut engine = Engine::new();
+        published_partition(&mut engine, "p", 1, &[5, 5, 5], 1, "west");
+        engine
+            .correct(&[CorrectionItem::new(
+                "p",
+                1,
+                vec![ObservationRemoval::new(5, 3).unwrap()],
+                vec![],
+            )])
+            .unwrap();
+        let new_id = GenerationId::new("p", 2).unwrap();
+        assert_eq!(engine.catalog.get(&new_id).unwrap().sketch().count(), 0);
+        assert_eq!(
+            engine.reference.values_of(&new_id).unwrap(),
+            Vec::<i64>::new()
+        );
+        assert!(matches!(
+            engine.quantile(&Selector::new(), 0.5).unwrap(),
+            QueryOutcome::Empty {
+                reason: crate::query::EmptyReason::MatchingPopulationEmpty,
+                ..
+            }
+        ));
+        // A further correction can repopulate the partition at generation 3.
+        engine
+            .correct(&[CorrectionItem::new("p", 2, vec![], vec![1, 2])])
+            .unwrap();
+        assert_eq!(
+            engine
+                .reference
+                .values_of(&GenerationId::new("p", 3).unwrap())
+                .unwrap(),
+            &[1, 2]
+        );
+    }
+
+    #[test]
+    fn correction_keeps_dimensions_weight_and_capacity() {
+        let mut engine = Engine::new();
+        let mut dimensions = Dimensions::new();
+        dimensions.insert("region".into(), "west".into());
+        dimensions.insert("class".into(), "latency".into());
+        engine
+            .create_partition(GenerationId::new("p", 1).unwrap(), 32, dimensions, 7)
+            .unwrap();
+        engine
+            .ingest(&GenerationId::new("p", 1).unwrap(), &[1, 2, 3, 4])
+            .unwrap();
+        engine.seal(&GenerationId::new("p", 1).unwrap()).unwrap();
+        engine.publish(&GenerationId::new("p", 1).unwrap()).unwrap();
+        engine
+            .correct(&[CorrectionItem::new(
+                "p",
+                1,
+                vec![ObservationRemoval::new(2, 1).unwrap()],
+                vec![9],
+            )])
+            .unwrap();
+        let current = engine.catalog.current("p").unwrap();
+        assert_eq!(current.weight(), 7);
+        assert_eq!(current.sketch().k(), 32);
+        assert_eq!(
+            current.dimensions().get("region").map(String::as_str),
+            Some("west")
+        );
+        assert_eq!(
+            current.dimensions().get("class").map(String::as_str),
+            Some("latency")
+        );
     }
 }

@@ -281,6 +281,14 @@ impl ExactStore {
         Ok((values, sources))
     }
 
+    /// Exact observations held for a generation, in insertion order.  Used by
+    /// corrections to rebuild a replacement generation from precise rows.
+    pub fn values_of(&self, id: &GenerationId) -> Option<&[i64]> {
+        self.generations
+            .get(id)
+            .map(|generation| generation.values.as_slice())
+    }
+
     pub(crate) fn export_rows(&self) -> Vec<(GenerationId, Dimensions, u32, Vec<i64>, bool, bool)> {
         self.generations
             .values()

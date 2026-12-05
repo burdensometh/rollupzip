@@ -16,4 +16,14 @@ CDF 85 region=west class=latency
 COMPARE QUANTILE 0.5 region=west class=latency
 COMPARE CDF 85 region=west class=latency
 ROLLUP BALANCED west-a 1 west-b 1 east 1
+# A missed-collection fix: remove two duplicate readings from west-a, add the
+# two precise observations that were lost, and drop one bad reading in east.
+# Both partitions republish as generation 2 in one atomic batch.
+CORRECT west-a 1 0:2 -9,-100 east 1 1003:1 none
+QUANTILE 0.5 region=west class=latency
+COMPARE QUANTILE 0.5 region=west class=latency
+# A stale source generation and an overdrawn multiset are both refused;
+# neither changes any partition.
+CORRECT west-a 1 none 7
+CORRECT west-a 2 0:9 none
 QUIT
