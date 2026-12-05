@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Format"],"fn":["crc32","decode","encode_v1","encode_v2"],"struct":["DecodeReceipt"]};

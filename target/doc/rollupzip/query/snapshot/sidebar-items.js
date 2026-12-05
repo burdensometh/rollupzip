@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SnapshotFreshness","SnapshotPolicy"],"fn":["cdf_snapshot","cdf_snapshot_strict","cdf_with_policy","quantile_snapshot","quantile_snapshot_strict","quantile_with_policy"],"struct":["FrozenSource","SelectionSnapshot"]};

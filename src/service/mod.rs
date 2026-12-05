@@ -10,6 +10,7 @@ use crate::catalog::{
 use crate::codec::crc32;
 use crate::error::{Error, Result};
 use crate::merge::{self, MergeReceipt, NoopObserver, TreeShape};
+use crate::query::snapshot::{SelectionSnapshot, SnapshotPolicy};
 use crate::query::{self, QueryOutcome, Selector};
 use crate::reference::{Comparison, ContractStatus, ExactStore};
 
@@ -57,6 +58,9 @@ pub struct CdfCompareReceipt {
 pub struct Engine {
     catalog: Catalog,
     reference: ExactStore,
+    /// Named selection snapshots planned by the session.  The bindings are
+    /// value objects; execution always re-verifies them against the catalog.
+    selection_snapshots: BTreeMap<String, SelectionSnapshot>,
 }
 
 impl Default for Engine {
@@ -70,6 +74,7 @@ impl Engine {
         Self {
             catalog: Catalog::new(),
             reference: ExactStore::new(),
+            selection_snapshots: BTreeMap::new(),
         }
     }
 
@@ -79,6 +84,108 @@ impl Engine {
 
     pub fn reference(&self) -> &ExactStore {
         &self.reference
+    }
+
+    /// Plan a named selection snapshot: resolve `selector` against the current
+    /// published generations once and freeze the exact source set, revision
+    /// and per-generation weights.  A later publication cannot change what
+    /// executing this snapshot reads.
+    pub fn plan_selection_snapshot(
+        &mut self,
+        name: impl Into<String>,
+        selector: Selector,
+    ) -> Result<SelectionSnapshot> {
+        let snapshot = SelectionSnapshot::plan(&self.catalog, selector)?;
+        self.selection_snapshots
+            .insert(name.into(), snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub fn selection_snapshot(&self, name: &str) -> Option<&SelectionSnapshot> {
+        self.selection_snapshots.get(name)
+    }
+
+    pub fn selection_snapshot_names(&self) -> impl Iterator<Item = (&String, &SelectionSnapshot)> {
+        self.selection_snapshots.iter()
+    }
+
+    fn require_selection_snapshot(&self, name: &str) -> Result<&SelectionSnapshot> {
+        self.selection_snapshots.get(name).ok_or_else(|| {
+            Error::NotFound(format!("selection snapshot {name:?} has not been planned"))
+        })
+    }
+
+    /// Execute a quantile query against a named snapshot using the given
+    /// expiry policy.  Only the snapshot's exact generations and frozen
+    /// weights are used.
+    pub fn quantile_selection_snapshot(
+        &self,
+        name: &str,
+        fraction: f64,
+        policy: SnapshotPolicy,
+    ) -> Result<QueryOutcome<query::QuantileReceipt>> {
+        let snapshot = self.require_selection_snapshot(name)?;
+        query::snapshot::quantile_with_policy(&self.catalog, snapshot, fraction, policy)
+    }
+
+    /// Execute a CDF query against a named snapshot using the given expiry
+    /// policy.
+    pub fn cdf_selection_snapshot(
+        &self,
+        name: &str,
+        value: i64,
+        policy: SnapshotPolicy,
+    ) -> Result<QueryOutcome<query::CdfReceipt>> {
+        let snapshot = self.require_selection_snapshot(name)?;
+        query::snapshot::cdf_with_policy(&self.catalog, snapshot, value, policy)
+    }
+
+    /// Snapshot-backed quantile contract check.  The approximate composition
+    /// and the independent exact sort both use the snapshot's frozen source
+    /// set, so reconciliation compares the same collection.
+    pub fn compare_quantile_selection_snapshot(
+        &self,
+        name: &str,
+        fraction: f64,
+        policy: SnapshotPolicy,
+    ) -> Result<CompareReceipt> {
+        let snapshot = self.require_selection_snapshot(name)?;
+        let outcome =
+            query::snapshot::quantile_with_policy(&self.catalog, snapshot, fraction, policy)?;
+        let QueryOutcome::Value(approximate) = outcome else {
+            return Err(Error::EmptyPopulation);
+        };
+        let comparison = self
+            .reference
+            .compare_quantile_snapshot(snapshot, &approximate)?;
+        Ok(CompareReceipt {
+            approximate,
+            comparison,
+        })
+    }
+
+    /// Snapshot-backed CDF contract check with the exact count drawn from the
+    /// same frozen source set.
+    pub fn compare_cdf_selection_snapshot(
+        &self,
+        name: &str,
+        value: i64,
+        policy: SnapshotPolicy,
+    ) -> Result<CdfCompareReceipt> {
+        let snapshot = self.require_selection_snapshot(name)?;
+        let outcome = query::snapshot::cdf_with_policy(&self.catalog, snapshot, value, policy)?;
+        let QueryOutcome::Value(approximate) = outcome else {
+            return Err(Error::EmptyPopulation);
+        };
+        let exact = self.reference.cdf_over_sources(&snapshot.sources, value)?;
+        let status = self
+            .reference
+            .compare_cdf_snapshot(snapshot, &approximate)?;
+        Ok(CdfCompareReceipt {
+            approximate,
+            status,
+            exact_count: exact.count,
+        })
     }
 
     pub fn create_partition(
@@ -582,5 +689,108 @@ mod tests {
         let receipt = engine.rollup(&ids, TreeShape::Balanced).unwrap();
         assert_eq!(receipt.sketch.count(), 400);
         assert_eq!(receipt.input_ids.len(), 2);
+    }
+
+    #[test]
+    fn selection_snapshot_compare_reconciles_the_same_frozen_set_after_drift() {
+        let mut engine = Engine::new();
+        let mut west_dims = Dimensions::new();
+        west_dims.insert("region".into(), "west".into());
+        west_dims.insert("class".into(), "latency".into());
+
+        let a = GenerationId::new("west-a", 1).unwrap();
+        engine
+            .create_partition(a.clone(), 16, west_dims.clone(), 1)
+            .unwrap();
+        engine.ingest(&a, &(0..100).collect::<Vec<_>>()).unwrap();
+        engine.seal(&a).unwrap();
+        engine.publish(&a).unwrap();
+
+        let b = GenerationId::new("west-b", 1).unwrap();
+        engine
+            .create_partition(b.clone(), 16, west_dims.clone(), 4)
+            .unwrap();
+        engine
+            .ingest(&b, &(1_000..1_100).collect::<Vec<_>>())
+            .unwrap();
+        engine.seal(&b).unwrap();
+        engine.publish(&b).unwrap();
+
+        let selector = Selector::new()
+            .with_equal("region", "west")
+            .unwrap()
+            .with_equal("class", "latency")
+            .unwrap();
+        let snapshot = engine
+            .plan_selection_snapshot("west", selector.clone())
+            .unwrap();
+        assert_eq!(snapshot.revision, 2);
+
+        let old = engine
+            .compare_quantile_selection_snapshot("west", 0.5, SnapshotPolicy::Reproduce)
+            .unwrap();
+        assert_eq!(old.comparison.status, ContractStatus::Satisfied);
+        assert_eq!(old.approximate.weighted_population, 500);
+        assert_eq!(old.comparison.population, 500);
+        assert_eq!(old.approximate.sources.len(), 2);
+
+        // A replacement release keeps the same dimensions, row count and
+        // weight but carries a completely different batch.  Populations stay
+        // equal, so only source identity can reveal the drift.
+        let a2 = GenerationId::new("west-a", 2).unwrap();
+        engine
+            .create_partition(a2.clone(), 16, west_dims.clone(), 1)
+            .unwrap();
+        engine
+            .ingest(&a2, &(5_000..5_100).collect::<Vec<_>>())
+            .unwrap();
+        engine.seal(&a2).unwrap();
+        engine.publish(&a2).unwrap();
+
+        let pinned = engine
+            .compare_quantile_selection_snapshot("west", 0.5, SnapshotPolicy::Reproduce)
+            .unwrap();
+        assert_eq!(pinned.comparison.status, ContractStatus::Satisfied);
+        assert_eq!(pinned.approximate.weighted_population, 500);
+        // The approximate value is a retained sketch sample; `Satisfied`
+        // above proves its exact rank is covered by the published interval.
+        let ids: Vec<_> = pinned
+            .approximate
+            .sources
+            .iter()
+            .map(|source| source.id.display())
+            .collect();
+        assert_eq!(ids, vec!["west-a@1", "west-b@1"]);
+
+        // Strict policy explicitly rejects the drifted binding.
+        let strict =
+            engine.compare_quantile_selection_snapshot("west", 0.5, SnapshotPolicy::RequireFresh);
+        assert!(matches!(strict, Err(Error::StateConflict(_))));
+
+        // A receipt produced from the drifted live set fails reconciliation
+        // against the snapshot's exact source collection with SourceSetMismatch.
+        let QueryOutcome::Value(live_receipt) = engine.quantile(&selector, 0.5).unwrap() else {
+            panic!("live query expected a value");
+        };
+        assert_eq!(live_receipt.weighted_population, 500);
+        let snapshot = engine.selection_snapshot("west").unwrap();
+        let comparison = engine
+            .reference()
+            .compare_quantile_snapshot(snapshot, &live_receipt)
+            .unwrap();
+        assert_eq!(comparison.status, ContractStatus::SourceSetMismatch);
+
+        // CDF reconciliation uses the same frozen collection and exact count.
+        let cdf = engine
+            .compare_cdf_selection_snapshot("west", 100, SnapshotPolicy::Reproduce)
+            .unwrap();
+        assert_eq!(cdf.status, ContractStatus::Satisfied);
+        assert_eq!(cdf.exact_count, 100);
+
+        // An unknown snapshot name is a typed not-found error.
+        assert!(matches!(
+            engine.quantile_selection_snapshot("missing", 0.5, SnapshotPolicy::Reproduce),
+            Err(Error::NotFound(_))
+        ));
     }
 }

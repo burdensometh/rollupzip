@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_K","MAX_LEVELS","MIN_K"],"fn":["target_rank"],"struct":["Cdf","LevelSummary","Quantile","Sketch"]};

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::catalog::{Dimensions, GenerationId};
 use crate::error::{Error, Result};
+use crate::query::snapshot::{FrozenSource, SelectionSnapshot};
 use crate::query::{CdfReceipt, QuantileReceipt, Selector};
 use crate::sketch::target_rank;
 
@@ -237,6 +238,168 @@ impl ExactStore {
         } else {
             Ok(ContractStatus::Satisfied)
         }
+    }
+
+    /// Exact quantile over an explicit frozen source set.  This is the
+    /// reconciliation counterpart of snapshot execution: it never re-resolves
+    /// the selector against the current catalog, so approximate and exact
+    /// sides always share the same source collection and frozen weights.
+    pub fn quantile_over_sources(
+        &self,
+        sources: &[FrozenSource],
+        fraction: f64,
+    ) -> Result<ExactQuantile> {
+        if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+            return Err(Error::InvalidInput(
+                "invalid exact quantile fraction".into(),
+            ));
+        }
+        let (mut values, source_ids) = self.weighted_values_over_sources(sources)?;
+        if values.is_empty() {
+            return Err(Error::EmptyPopulation);
+        }
+        values.sort_unstable();
+        let target = target_rank(values.len() as u64, fraction);
+        Ok(ExactQuantile {
+            value: values[(target - 1) as usize],
+            target_rank: target,
+            population: values.len() as u64,
+            sources: source_ids,
+        })
+    }
+
+    /// Exact CDF over an explicit frozen source set.
+    pub fn cdf_over_sources(&self, sources: &[FrozenSource], value: i64) -> Result<ExactCdf> {
+        let (values, source_ids) = self.weighted_values_over_sources(sources)?;
+        if values.is_empty() {
+            return Err(Error::EmptyPopulation);
+        }
+        Ok(ExactCdf {
+            value,
+            count: values
+                .iter()
+                .filter(|candidate| **candidate <= value)
+                .count() as u64,
+            population: values.len() as u64,
+            sources: source_ids,
+        })
+    }
+
+    /// Contract comparison for a snapshot-produced quantile receipt.
+    pub fn compare_quantile_snapshot(
+        &self,
+        snapshot: &SelectionSnapshot,
+        approximate: &QuantileReceipt,
+    ) -> Result<Comparison> {
+        let exact = self.quantile_over_sources(&snapshot.sources, approximate.fraction)?;
+        let mut approx_sources: Vec<GenerationId> = approximate
+            .sources
+            .iter()
+            .map(|source| source.id.clone())
+            .collect();
+        approx_sources.sort();
+        let status = if exact.population != approximate.weighted_population {
+            ContractStatus::PopulationMismatch
+        } else if exact.sources != approx_sources {
+            ContractStatus::SourceSetMismatch
+        } else {
+            let (low, high) = self.rank_range_over_sources(&snapshot.sources, approximate.value)?;
+            if high < approximate.rank_low || low > approximate.rank_high {
+                ContractStatus::RankOutsidePublishedInterval
+            } else {
+                ContractStatus::Satisfied
+            }
+        };
+        let (rank_low, rank_high) =
+            self.rank_range_over_sources(&snapshot.sources, approximate.value)?;
+        Ok(Comparison {
+            status,
+            approximate_value: approximate.value,
+            exact_value: exact.value,
+            exact_rank_of_approximate_low: rank_low,
+            exact_rank_of_approximate_high: rank_high,
+            published_rank_low: approximate.rank_low,
+            published_rank_high: approximate.rank_high,
+            population: exact.population,
+        })
+    }
+
+    /// Contract comparison for a snapshot-produced CDF receipt.
+    pub fn compare_cdf_snapshot(
+        &self,
+        snapshot: &SelectionSnapshot,
+        approximate: &CdfReceipt,
+    ) -> Result<ContractStatus> {
+        let exact = self.cdf_over_sources(&snapshot.sources, approximate.value)?;
+        if exact.population != approximate.weighted_population {
+            return Ok(ContractStatus::PopulationMismatch);
+        }
+        if exact.count < approximate.count_low || exact.count > approximate.count_high {
+            Ok(ContractStatus::RankOutsidePublishedInterval)
+        } else {
+            Ok(ContractStatus::Satisfied)
+        }
+    }
+
+    fn rank_range_over_sources(&self, sources: &[FrozenSource], value: i64) -> Result<(u64, u64)> {
+        let (mut values, _) = self.weighted_values_over_sources(sources)?;
+        if values.is_empty() {
+            return Err(Error::EmptyPopulation);
+        }
+        values.sort_unstable();
+        let lower = values.partition_point(|candidate| *candidate < value) as u64 + 1;
+        let upper = values.partition_point(|candidate| *candidate <= value) as u64;
+        if lower > upper {
+            Ok((lower, lower))
+        } else {
+            Ok((lower, upper))
+        }
+    }
+
+    /// Expand exact rows for exactly the frozen bindings, repeating each
+    /// generation's rows by its frozen weight.  Identity/weight/dimensions
+    /// are checked against the retained exact generation so the exact side
+    /// cannot drift to a replacement release.
+    fn weighted_values_over_sources(
+        &self,
+        sources: &[FrozenSource],
+    ) -> Result<(Vec<i64>, Vec<GenerationId>)> {
+        let mut values = Vec::new();
+        let mut source_ids = Vec::with_capacity(sources.len());
+        for source in sources {
+            let generation = self
+                .generations
+                .get(&source.id)
+                .ok_or_else(|| Error::NotFound(format!("exact {}", source.id.display())))?;
+            if generation.weight != source.weight {
+                return Err(Error::StateConflict(format!(
+                    "exact weight binding for {} drifted: frozen {} vs store {}",
+                    source.id.display(),
+                    source.weight,
+                    generation.weight
+                )));
+            }
+            if generation.dimensions != source.dimensions {
+                return Err(Error::StateConflict(format!(
+                    "exact dimension binding for {} drifted",
+                    source.id.display()
+                )));
+            }
+            let extra = generation
+                .values
+                .len()
+                .checked_mul(source.weight as usize)
+                .ok_or(Error::Overflow("exact weighted rows"))?;
+            values
+                .try_reserve(extra)
+                .map_err(|_| Error::Overflow("exact weighted rows"))?;
+            for _ in 0..source.weight {
+                values.extend_from_slice(&generation.values);
+            }
+            source_ids.push(source.id.clone());
+        }
+        source_ids.sort();
+        Ok((values, source_ids))
     }
 
     fn rank_range(&self, selector: &Selector, value: i64) -> Result<(u64, u64)> {

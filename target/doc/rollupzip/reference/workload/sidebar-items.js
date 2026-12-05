@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Distribution"],"fn":["compare_quantile_series","generate","materialize"],"struct":["PartitionSpec","PartitionSummary","QuantileSeriesPoint","WorkloadReceipt","WorkloadSpec"]};

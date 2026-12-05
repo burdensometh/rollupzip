@@ -1,0 +1,47 @@
+# Selection snapshot binding: plan once, then survive a replacement release.
+#
+# The first two publications are the planned source set.  `PLAN` freezes the
+# catalog revision and the exact generation codes (west-a@1, west-b@1) with
+# their weights and dimension bindings.  The later west-a@2 release replaces
+# the partition's current generation (new batch, weight 9, and class=size),
+# but snapshot execution keeps reading the frozen generations.  The strict
+# policy line is expected to fail with ERR kind=state-conflict: an expired
+# snapshot is explicitly rejected instead of silently mixing revisions.
+
+CREATE west-a 1 32 1 region=west class=latency
+ADD west-a 1 -9,-5,-1,0,0,0,4,8,13,21
+SEAL west-a 1
+PUBLISH west-a 1
+CREATE west-b 1 16 4 region=west class=latency
+ADD west-b 1 80,81,82,83,84,85,86,87,88,89
+SEAL west-b 1
+PUBLISH west-b 1
+PLAN west-latency region=west class=latency
+
+# Live query and snapshot agree while the binding is fresh (revision 2).
+QUANTILE 0.5 region=west class=latency
+SELECTION QUANTILE west-latency 0.5
+SELECTION CDF west-latency 85
+SELECTION COMPARE QUANTILE west-latency 0.5
+SELECTION COMPARE CDF west-latency 85
+
+# A new release replaces west-a: different data, weight and dimensions.
+CREATE west-a 2 32 9 region=west class=size
+ADD west-a 2 900,901,902,903,904,905,906,907,908,909
+SEAL west-a 2
+PUBLISH west-a 2
+
+# Name/dimension-based resolution now sees only west-b@1 (west-a@2 changed
+# class to size and west-a@1 is superseded): the ordinary query drifted.
+QUANTILE 0.5 region=west class=latency
+
+# The snapshot reproduces the original west-a@1 + west-b@1 result exactly and
+# reconciles against the same frozen source set in the exact store.
+SELECTION QUANTILE west-latency 0.5
+SELECTION CDF west-latency 85
+SELECTION COMPARE QUANTILE west-latency 0.5
+SELECTION COMPARE CDF west-latency 85
+
+# Strict policy refuses the revision drift instead of replaying.
+SELECTION QUANTILE west-latency 0.5 strict
+QUIT

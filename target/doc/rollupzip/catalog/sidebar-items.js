@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CatalogEvent","GenerationState"],"struct":["Catalog","CatalogSnapshot","Generation","GenerationId","NoopCatalogObserver","PublishReceipt"],"trait":["CatalogObserver"],"type":["Dimensions"]};

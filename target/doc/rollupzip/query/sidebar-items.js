@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["EmptyReason","QueryOutcome"],"fn":["cdf","quantile"],"mod":["snapshot"],"struct":["CdfReceipt","QuantileReceipt","Selector","SourceReceipt"]};

@@ -1,10 +1,23 @@
 //! Filtered and weighted composition of published sketches.
+//!
+//! Ordinary queries re-resolve selectors against the *current* published
+//! generations at execution time.  [`snapshot::SelectionSnapshot`] instead
+//! freezes the exact source set (catalog revision + `partition@generation`
+//! codes + per-generation weights), so a later publication can never mix a
+//! new batch into an already planned selection.
+
+pub mod snapshot;
+
+pub use snapshot::{
+    cdf_snapshot, cdf_snapshot_strict, quantile_snapshot, quantile_snapshot_strict, FrozenSource,
+    SelectionSnapshot, SnapshotFreshness, SnapshotPolicy,
+};
 
 use std::collections::BTreeMap;
 
 use crate::catalog::{Catalog, Dimensions, Generation, GenerationId, GenerationState};
 use crate::error::{Error, Result};
-use crate::sketch::target_rank;
+use crate::sketch::{target_rank, Sketch};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Selector {
@@ -124,13 +137,44 @@ pub fn quantile(
             catalog_revision: catalog.revision(),
         });
     }
-    let aggregate = aggregate(&selected.generations)?;
+    let aggregate = aggregate_generations(&selected.generations)?;
     if aggregate.population == 0 {
         return Ok(QueryOutcome::Empty {
             reason: EmptyReason::MatchingPopulationEmpty,
             catalog_revision: catalog.revision(),
         });
     }
+    let receipt = build_quantile_receipt(fraction, &aggregate, catalog.revision())?;
+    Ok(QueryOutcome::Value(receipt))
+}
+
+pub fn cdf(catalog: &Catalog, selector: &Selector, value: i64) -> Result<QueryOutcome<CdfReceipt>> {
+    let selected = select(catalog, selector)?;
+    if selected.generations.is_empty() {
+        return Ok(QueryOutcome::Empty {
+            reason: selected.empty_reason,
+            catalog_revision: catalog.revision(),
+        });
+    }
+    let aggregate = aggregate_generations(&selected.generations)?;
+    if aggregate.population == 0 {
+        return Ok(QueryOutcome::Empty {
+            reason: EmptyReason::MatchingPopulationEmpty,
+            catalog_revision: catalog.revision(),
+        });
+    }
+    let receipt = build_cdf_receipt(value, &aggregate, catalog.revision())?;
+    Ok(QueryOutcome::Value(receipt))
+}
+
+/// Build the quantile receipt from an already aggregated source set.  The rank
+/// walk and interval clamping are shared by live queries and pinned snapshot
+/// execution so both paths compute identical numbers for identical sources.
+fn build_quantile_receipt(
+    fraction: f64,
+    aggregate: &Aggregate,
+    revision: u64,
+) -> Result<QuantileReceipt> {
     let target = target_rank(aggregate.population, fraction);
     let mut cumulative = 0u64;
     let mut chosen = aggregate
@@ -147,7 +191,7 @@ pub fn quantile(
             break;
         }
     }
-    Ok(QueryOutcome::Value(QuantileReceipt {
+    Ok(QuantileReceipt {
         fraction,
         value: chosen,
         target_rank: target,
@@ -158,26 +202,13 @@ pub fn quantile(
         weighted_population: aggregate.population,
         weighted_rank_error: aggregate.rank_error,
         retained_samples: aggregate.samples.len(),
-        catalog_revision: catalog.revision(),
-        sources: aggregate.sources,
-    }))
+        catalog_revision: revision,
+        sources: aggregate.sources.clone(),
+    })
 }
 
-pub fn cdf(catalog: &Catalog, selector: &Selector, value: i64) -> Result<QueryOutcome<CdfReceipt>> {
-    let selected = select(catalog, selector)?;
-    if selected.generations.is_empty() {
-        return Ok(QueryOutcome::Empty {
-            reason: selected.empty_reason,
-            catalog_revision: catalog.revision(),
-        });
-    }
-    let aggregate = aggregate(&selected.generations)?;
-    if aggregate.population == 0 {
-        return Ok(QueryOutcome::Empty {
-            reason: EmptyReason::MatchingPopulationEmpty,
-            catalog_revision: catalog.revision(),
-        });
-    }
+/// Build the CDF receipt from an already aggregated source set.
+fn build_cdf_receipt(value: i64, aggregate: &Aggregate, revision: u64) -> Result<CdfReceipt> {
     let estimate = aggregate.samples.iter().try_fold(0u64, |sum, sample| {
         if sample.0 <= value {
             sum.checked_add(sample.1)
@@ -186,7 +217,7 @@ pub fn cdf(catalog: &Catalog, selector: &Selector, value: i64) -> Result<QueryOu
             Ok(sum)
         }
     })?;
-    Ok(QueryOutcome::Value(CdfReceipt {
+    Ok(CdfReceipt {
         value,
         estimated_count: estimate,
         count_low: estimate.saturating_sub(aggregate.rank_error),
@@ -195,9 +226,9 @@ pub fn cdf(catalog: &Catalog, selector: &Selector, value: i64) -> Result<QueryOu
             .min(aggregate.population),
         weighted_population: aggregate.population,
         weighted_rank_error: aggregate.rank_error,
-        catalog_revision: catalog.revision(),
-        sources: aggregate.sources,
-    }))
+        catalog_revision: revision,
+        sources: aggregate.sources.clone(),
+    })
 }
 
 struct Selection<'a> {
@@ -241,34 +272,56 @@ struct Aggregate {
     sources: Vec<SourceReceipt>,
 }
 
-fn aggregate(generations: &[&Generation]) -> Result<Aggregate> {
-    let retained: usize = generations
+/// One weighted source entering a composition.  Live queries supply the
+/// generation's current weight; snapshot execution supplies the weight frozen
+/// in the selection binding, so a later weight change on a new release cannot
+/// alter a pinned result.
+struct AggregateEntry<'a> {
+    id: &'a GenerationId,
+    sketch: &'a Sketch,
+    weight: u32,
+}
+
+fn aggregate_generations(generations: &[&Generation]) -> Result<Aggregate> {
+    let entries: Vec<AggregateEntry<'_>> = generations
         .iter()
-        .map(|generation| generation.sketch().retained_len())
+        .map(|generation| AggregateEntry {
+            id: generation.id(),
+            sketch: generation.sketch(),
+            weight: generation.weight(),
+        })
+        .collect();
+    aggregate(&entries)
+}
+
+fn aggregate(entries: &[AggregateEntry<'_>]) -> Result<Aggregate> {
+    let retained: usize = entries
+        .iter()
+        .map(|entry| entry.sketch.retained_len())
         .sum();
     let mut samples = Vec::with_capacity(retained);
     let mut population = 0u64;
     let mut rank_error = 0u64;
-    let mut sources = Vec::with_capacity(generations.len());
-    for generation in generations {
-        let scale = generation.weight() as u64;
-        let source_population = generation
-            .sketch()
+    let mut sources = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let scale = entry.weight as u64;
+        let source_population = entry
+            .sketch
             .count()
             .checked_mul(scale)
             .ok_or(Error::Overflow("weighted population"))?;
         population = population
             .checked_add(source_population)
             .ok_or(Error::Overflow("weighted population"))?;
-        let source_error = generation
-            .sketch()
+        let source_error = entry
+            .sketch
             .rank_error()
             .checked_mul(scale)
             .ok_or(Error::Overflow("weighted rank error"))?;
         rank_error = rank_error
             .checked_add(source_error)
             .ok_or(Error::Overflow("weighted rank error"))?;
-        for (value, weight) in generation.sketch().weighted_samples()? {
+        for (value, weight) in entry.sketch.weighted_samples()? {
             samples.push((
                 value,
                 weight
@@ -277,11 +330,11 @@ fn aggregate(generations: &[&Generation]) -> Result<Aggregate> {
             ));
         }
         sources.push(SourceReceipt {
-            id: generation.id().clone(),
-            rows: generation.sketch().count(),
-            partition_weight: generation.weight(),
-            rank_error: generation.sketch().rank_error(),
-            k: generation.sketch().k(),
+            id: entry.id.clone(),
+            rows: entry.sketch.count(),
+            partition_weight: entry.weight,
+            rank_error: entry.sketch.rank_error(),
+            k: entry.sketch.k(),
         });
     }
     samples.sort_unstable_by_key(|sample| sample.0);

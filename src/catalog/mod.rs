@@ -326,7 +326,7 @@ impl Catalog {
 
     pub fn restore(snapshot: CatalogSnapshot) -> Result<Self> {
         let mut generations = BTreeMap::new();
-        for mut generation in snapshot.generations {
+        for generation in snapshot.generations {
             validate_dimensions(&generation.dimensions)?;
             if generation.weight == 0 {
                 return Err(Error::CorruptData("zero partition weight".into()));

@@ -30,7 +30,18 @@ QUIT
 
 Each retained sample at compactor level `L` represents `2^L` rows. Compaction adds a conservative rank-error contribution. Quantile receipts contain the target rank and a closed interval; CDF receipts contain an estimated count and a closed interval. Partition weights multiply represented rows and the corresponding error contribution. This is a deterministic bound, not a probabilistic confidence percentage.
 
-Only published generations participate in queries. Mutable and sealed generations remain invisible, superseded generations remain addressable for explicit rollups, and selectors bind the current catalog revision. A snapshot replays publication generations and verifies its checksum before becoming visible.
+Only published generations participate in queries. Mutable and sealed generations remain invisible, superseded generations remain addressable for explicit rollups, and ordinary selectors resolve the current catalog revision at execution time. The durable `SNAPSHOT`/`OPEN` file replays publication generations and verifies its checksum before becoming visible.
 
-See [docs/protocol.md](docs/protocol.md) for the complete protocol and [samples/demo.rz](samples/demo.rz) for a replayable scenario.
+## Selection snapshots
+
+A query plan that selects partitions must not silently follow a later release: after planning, a new `PUBLISH` can replace a partition's current generation and its dimensions, so reading by partition name would mix two batches. `PLAN name [selectors]` freezes a **selection snapshot** bound to the catalog revision and to exact `partition@generation` codes, together with each generation's frozen weight, dimensions and canonical-sketch checksum. `SELECTION QUANTILE|CDF|COMPARE name ...` executes only that frozen set — verified as a whole before computation — with weights frozen per generation.
+
+An expired snapshot has exactly two safe outcomes, chosen by policy:
+
+- `reproduce` (default): the bound generations are retained as superseded and their checksums verify, so the snapshot reproduces the original result byte-for-byte at the newer revision;
+- `strict`: drift is rejected with a typed `state-conflict` error instead of returning a half-new, half-old answer.
+
+`SELECTION COMPARE` reconciles the approximate sketch against the independent exact store using the **same frozen source set**, so contract checks never compare two different collections. The end-to-end drift scenario is [samples/selection-snapshot.rz](samples/selection-snapshot.rz); the library entry points are `rollupzip::query::snapshot::SelectionSnapshot::plan` and `quantile_snapshot`/`cdf_snapshot` (with `_strict` variants).
+
+See [docs/protocol.md](docs/protocol.md) for the complete protocol and [samples/demo.rz](samples/demo.rz) for the basic replayable scenario.
 
