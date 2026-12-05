@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::codec::{crc32, encode_v2};
+use crate::codec::{crc32, encode_v2, Format};
 use crate::error::{Error, Result};
 use crate::sketch::Sketch;
 
@@ -43,7 +43,7 @@ pub struct MergeInput {
     pub id: InputId,
     pub sketch: Sketch,
     pub sealed: bool,
-    pub source_format: u16,
+    pub source_format: Format,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +81,24 @@ pub struct MergeNodeReceipt {
     pub encoded_checksum: u32,
 }
 
+/// Provenance of one merge input: which record format it was loaded from and
+/// whether it reached the catalog through legacy migration.  Mixed-format
+/// rollups keep this visible instead of silently treating every input as
+/// native v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeSource {
+    pub id: InputId,
+    pub source_format: Format,
+    pub migrated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeReceipt {
     pub plan_id: String,
     pub root: String,
     pub tree_fingerprint: String,
     pub input_ids: Vec<InputId>,
+    pub sources: Vec<MergeSource>,
     pub nodes: Vec<MergeNodeReceipt>,
     pub sketch: Sketch,
 }
@@ -252,11 +264,24 @@ pub fn execute(
         .ok_or_else(|| Error::StateConflict("merge root was not produced".into()))?;
     let tree_fingerprint = tree_fingerprint(plan, &receipts);
     observer.observe(MergeEvent::Published { root: &plan.root })?;
+    let sources = plan
+        .inputs
+        .iter()
+        .map(|id| {
+            let input = input_map[&id.stable_name()];
+            MergeSource {
+                id: id.clone(),
+                source_format: input.source_format,
+                migrated: input.source_format == Format::V1,
+            }
+        })
+        .collect();
     Ok(MergeReceipt {
         plan_id: plan.plan_id.clone(),
         root: plan.root.clone(),
         tree_fingerprint,
         input_ids: plan.inputs.clone(),
+        sources,
         nodes: receipts,
         sketch,
     })
@@ -357,7 +382,7 @@ mod tests {
             id: InputId::new(name, generation).unwrap(),
             sketch: Sketch::from_values(k, values).unwrap(),
             sealed: true,
-            source_format: 2,
+            source_format: Format::V2,
         }
     }
 
@@ -373,6 +398,26 @@ mod tests {
         assert_eq!(receipt.sketch.count(), 300);
         assert_eq!(receipt.sketch.k(), 16);
         assert_eq!(receipt.nodes.len(), 2);
+        assert!(receipt.sources.iter().all(|source| !source.migrated));
+    }
+
+    #[test]
+    fn mixed_format_inputs_keep_migration_visible_in_sources() {
+        let mut legacy = input("west", 1, 32, 0..100);
+        legacy.source_format = Format::V1;
+        let inputs = vec![legacy, input("east", 1, 16, 100..200)];
+        let plan = plan(&inputs, TreeShape::Balanced).unwrap();
+        let receipt = execute(&plan, &inputs, &mut NoopObserver).unwrap();
+        assert_eq!(receipt.sources.len(), 2);
+        // Sources follow the plan's sorted input order: east@1 then west@1.
+        let east = &receipt.sources[0];
+        assert_eq!(east.id.stable_name(), "east@1");
+        assert_eq!(east.source_format, Format::V2);
+        assert!(!east.migrated);
+        let west = &receipt.sources[1];
+        assert_eq!(west.id.stable_name(), "west@1");
+        assert_eq!(west.source_format, Format::V1);
+        assert!(west.migrated);
     }
 
     #[test]

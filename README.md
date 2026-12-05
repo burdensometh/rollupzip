@@ -2,6 +2,8 @@
 
 RollupZip is an embeddable Rust statistics store for deterministic, mergeable quantile sketches. It records a conservative rank-error interval, negotiates heterogeneous capacities during rollups, composes category-filtered partitions with integer weights, persists checksummed v1/v2 records, and keeps an independent exact store for contract checks.
 
+Legacy v1 records (raw observations) migrate to the canonical v2 layout on import: the replayed compactor preserves represented rows, retained level weights, and the accumulated error budget, corrupt or truncated records are quarantined per record, and merge and query receipts keep the migration visible as source provenance.
+
 The project has no third-party dependencies. Build and test it with a stable Rust toolchain:
 
 ```sh

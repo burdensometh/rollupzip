@@ -16,4 +16,13 @@ CDF 85 region=west class=latency
 COMPARE QUANTILE 0.5 region=west class=latency
 COMPARE CDF 85 region=west class=latency
 ROLLUP BALANCED west-a 1 west-b 1 east 1
+# Legacy v1 record (raw observations, hex) migrated to canonical v2 on import.
+MIGRATE archive 1 3 525a50317e0000000100080000000e00000000000000d8ffffffffffffffe1ffffffffffffffeafffffffffffffff3fffffffffffffffcffffffffffffff05000000000000000e0000000000000017000000000000002000000000000000290000000000000032000000000000003b0000000000000044000000000000004d00000000000000bd724e10 region=west class=latency
+INSPECT archive 1
+PUBLISH archive 1
+COMPARE QUANTILE 0.5 partition-prefix=archive
+# Mixed rollup: the receipt marks archive@1 as migrated.
+ROLLUP BALANCED archive 1 west-b 1
+# A truncated record is quarantined and leaves the engine untouched.
+MIGRATE broken 1 1 525a50317e00000001000800
 QUIT

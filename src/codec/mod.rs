@@ -20,6 +20,22 @@ pub enum Format {
     V2,
 }
 
+impl Format {
+    pub fn version(self) -> u16 {
+        match self {
+            Self::V1 => VERSION_V1,
+            Self::V2 => VERSION_V2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeReceipt {
     pub sketch: Sketch,
@@ -27,6 +43,31 @@ pub struct DecodeReceipt {
     pub migrated: bool,
     pub checksum: u32,
     pub canonical_len: usize,
+    /// Raw observations recovered from the record.  Only the v1 format stores
+    /// them; a v2 record retains weighted samples whose original rows are no
+    /// longer recoverable, so the field is `None` there.
+    pub raw_values: Option<Vec<i64>>,
+}
+
+/// Result of migrating a persisted record to the canonical v2 encoding.
+///
+/// The decoded sketch keeps its retained level weights and its accumulated
+/// rank-error budget; `canonical` is the v2 encoding of exactly that sketch.
+/// For a v2 input the canonical bytes are identical to the input, which makes
+/// migration idempotent for records that are already current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migration {
+    pub receipt: DecodeReceipt,
+    pub canonical: Vec<u8>,
+}
+
+/// Decode a v1 or v2 record and re-encode it as canonical v2.  Corrupt or
+/// truncated records are rejected by the decoder before any migration output
+/// is produced, so callers can isolate the failure to this one record.
+pub fn migrate(bytes: &[u8]) -> Result<Migration> {
+    let receipt = decode(bytes)?;
+    let canonical = encode_v2(&receipt.sketch)?;
+    Ok(Migration { receipt, canonical })
 }
 
 pub fn encode_v1(k: usize, raw_values: &[i64]) -> Result<Vec<u8>> {
@@ -123,8 +164,11 @@ fn decode_v1(reader: &mut Reader<'_>, checksum: u32) -> Result<DecodeReceipt> {
         ));
     }
     let mut sketch = Sketch::new(k)?;
+    let mut raw_values = Vec::with_capacity(count_usize);
     for _ in 0..count_usize {
-        sketch.insert(reader.i64()?)?;
+        let value = reader.i64()?;
+        sketch.insert(value)?;
+        raw_values.push(value);
     }
     let canonical_len = encode_v2(&sketch)?.len();
     Ok(DecodeReceipt {
@@ -133,6 +177,7 @@ fn decode_v1(reader: &mut Reader<'_>, checksum: u32) -> Result<DecodeReceipt> {
         migrated: true,
         checksum,
         canonical_len,
+        raw_values: Some(raw_values),
     })
 }
 
@@ -178,6 +223,7 @@ fn decode_v2(reader: &mut Reader<'_>, checksum: u32) -> Result<DecodeReceipt> {
         migrated: false,
         checksum,
         canonical_len,
+        raw_values: None,
     })
 }
 
@@ -316,6 +362,45 @@ mod tests {
         assert_eq!(decoded.source_format, Format::V1);
         assert!(decoded.migrated);
         assert_eq!(decoded.sketch.quantile(0.5).unwrap().value, 4);
+        assert_eq!(decoded.raw_values.as_deref(), Some(&[9, 1, 4, 4, 7][..]));
+    }
+
+    #[test]
+    fn migration_reencodes_v1_as_canonical_v2_keeping_weights_and_error() {
+        let values: Vec<i64> = (0..5_000).rev().collect();
+        let legacy = encode_v1(8, &values).unwrap();
+        let migration = migrate(&legacy).unwrap();
+        assert_eq!(migration.receipt.source_format, Format::V1);
+        assert!(migration.receipt.migrated);
+        // The canonical bytes decode as a native v2 record with no migration
+        // flag.  Canonical encoding sorts retained levels and stores the
+        // clamped public error budget, so the re-parsed sketch agrees with
+        // the migrated one on every queryable property: level weights,
+        // compaction epochs, represented rows, and the rank-error bound.
+        let reparsed = decode(&migration.canonical).unwrap();
+        assert_eq!(reparsed.source_format, Format::V2);
+        assert!(!reparsed.migrated);
+        assert_eq!(reparsed.sketch.summaries(), migration.receipt.sketch.summaries());
+        assert_eq!(reparsed.sketch.rank_error(), migration.receipt.sketch.rank_error());
+        let mut migrated_samples = migration.receipt.sketch.weighted_samples().unwrap();
+        migrated_samples.sort_unstable();
+        assert_eq!(reparsed.sketch.weighted_samples().unwrap(), migrated_samples);
+        // Migration is lossless against native ingestion of the same rows.
+        let native = Sketch::from_values(8, values.iter().copied()).unwrap();
+        assert_eq!(migration.receipt.sketch, native);
+        assert_eq!(migration.canonical, encode_v2(&native).unwrap());
+        assert_eq!(migration.receipt.canonical_len, migration.canonical.len());
+    }
+
+    #[test]
+    fn migration_of_v2_is_idempotent() {
+        let sketch = Sketch::from_values(16, 0..2_000).unwrap();
+        let bytes = encode_v2(&sketch).unwrap();
+        let migration = migrate(&bytes).unwrap();
+        assert_eq!(migration.receipt.source_format, Format::V2);
+        assert!(!migration.receipt.migrated);
+        assert_eq!(migration.canonical, bytes);
+        assert_eq!(migration.receipt.raw_values, None);
     }
 
     #[test]
@@ -325,5 +410,17 @@ mod tests {
         let mut corrupt = bytes;
         corrupt[12] ^= 0x40;
         assert!(matches!(decode(&corrupt), Err(Error::CorruptData(_))));
+    }
+
+    #[test]
+    fn truncated_v1_record_fails_without_partial_output() {
+        let bytes = encode_v1(8, &[3, 1, 4, 1, 5, 9, 2, 6]).unwrap();
+        for cut in [0, 4, 8, bytes.len() - 5, bytes.len() - 1] {
+            assert!(migrate(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut corrupt = bytes.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        assert!(matches!(migrate(&corrupt), Err(Error::CorruptData(_))));
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::catalog::{Catalog, Dimensions, Generation, GenerationId, GenerationState};
+use crate::codec::Format;
 use crate::error::{Error, Result};
 use crate::sketch::target_rank;
 
@@ -83,6 +84,11 @@ pub struct SourceReceipt {
     pub partition_weight: u32,
     pub rank_error: u64,
     pub k: usize,
+    /// Record format the source generation was loaded from and whether it
+    /// arrived through legacy migration, so composed queries keep the same
+    /// provenance the merge receipts expose.
+    pub source_format: Format,
+    pub migrated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,6 +288,8 @@ fn aggregate(generations: &[&Generation]) -> Result<Aggregate> {
             partition_weight: generation.weight(),
             rank_error: generation.sketch().rank_error(),
             k: generation.sketch().k(),
+            source_format: generation.source_format(),
+            migrated: generation.migrated(),
         });
     }
     samples.sort_unstable_by_key(|sample| sample.0);

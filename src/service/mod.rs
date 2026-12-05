@@ -5,8 +5,10 @@ use std::fs;
 use std::path::Path;
 
 use crate::catalog::{
-    Catalog, Dimensions, GenerationId, GenerationState, NoopCatalogObserver, PublishReceipt,
+    Catalog, Dimensions, GenerationId, GenerationState, ImportReceipt, NoopCatalogObserver,
+    PublishReceipt,
 };
+use crate::codec::Format;
 use crate::codec::crc32;
 use crate::error::{Error, Result};
 use crate::merge::{self, MergeReceipt, NoopObserver, TreeShape};
@@ -38,6 +40,32 @@ pub struct SnapshotReceipt {
     pub generations: usize,
     pub bytes: usize,
     pub checksum: u32,
+}
+
+/// One persisted record presented for migration: its target identity, the
+/// partition metadata, and the exact bytes the legacy or current writer
+/// produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationRequest {
+    pub id: GenerationId,
+    pub dimensions: Dimensions,
+    pub weight: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// A record that could not be migrated.  The failure is isolated to this
+/// record: it left no catalog or reference state behind, and the rest of the
+/// batch was still attempted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedRecord {
+    pub id: GenerationId,
+    pub error: Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MigrationReport {
+    pub migrated: Vec<ImportReceipt>,
+    pub quarantined: Vec<QuarantinedRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +210,60 @@ impl Engine {
         let inputs = self.catalog.merge_inputs(ids)?;
         let plan = merge::plan(&inputs, shape)?;
         merge::execute(&plan, &inputs, &mut NoopObserver)
+    }
+
+    /// Migrate a batch of persisted records into sealed generations.
+    ///
+    /// Every record is applied in its own transaction: the catalog and the
+    /// exact reference store are updated together, or the record lands in
+    /// `quarantined` with its error and the batch continues.  Legacy v1
+    /// records carry their raw observations, so the exact store is replayed
+    /// from them and contract checks keep working.  A record that is already
+    /// canonical v2 needs no migration; adopting one here would leave the
+    /// exact store without recoverable rows, so it is quarantined with a
+    /// clear reason instead of silently degrading the reference.
+    pub fn migrate_encoded(&mut self, records: Vec<MigrationRequest>) -> MigrationReport {
+        let mut report = MigrationReport::default();
+        for record in records {
+            match self.migrate_one(&record) {
+                Ok(receipt) => report.migrated.push(receipt),
+                Err(error) => report.quarantined.push(QuarantinedRecord {
+                    id: record.id,
+                    error,
+                }),
+            }
+        }
+        report
+    }
+
+    fn migrate_one(&mut self, record: &MigrationRequest) -> Result<ImportReceipt> {
+        let mut catalog = self.catalog.clone();
+        let mut reference = self.reference.clone();
+        let receipt = catalog.import_encoded(
+            record.id.clone(),
+            record.dimensions.clone(),
+            record.weight,
+            &record.bytes,
+        )?;
+        if receipt.source_format != Format::V1 {
+            return Err(Error::InvalidInput(format!(
+                "record for {} is already canonical v2; only legacy v1 records need migration",
+                record.id.display()
+            )));
+        }
+        let values = receipt.recovered_values.as_deref().ok_or_else(|| {
+            Error::CorruptData("v1 record yielded no observations".into())
+        })?;
+        reference.create(
+            record.id.clone(),
+            record.dimensions.clone(),
+            record.weight,
+        )?;
+        reference.ingest(&record.id, values.iter().copied())?;
+        reference.seal(&record.id)?;
+        self.catalog = catalog;
+        self.reference = reference;
+        Ok(receipt)
     }
 
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>> {
@@ -582,5 +664,232 @@ mod tests {
         let receipt = engine.rollup(&ids, TreeShape::Balanced).unwrap();
         assert_eq!(receipt.sketch.count(), 400);
         assert_eq!(receipt.input_ids.len(), 2);
+    }
+
+    fn migration_request(
+        partition: &str,
+        generation: u64,
+        weight: u32,
+        bytes: Vec<u8>,
+    ) -> MigrationRequest {
+        let mut dimensions = Dimensions::new();
+        dimensions.insert("region".into(), partition.into());
+        MigrationRequest {
+            id: GenerationId::new(partition, generation).unwrap(),
+            dimensions,
+            weight,
+            bytes,
+        }
+    }
+
+    /// Queryable shape of a quantile outcome: everything except provenance.
+    /// A migrated generation and a native one must agree on all of these;
+    /// their sources differ only in the recorded format and migration flag.
+    fn quantile_shape(
+        outcome: &QueryOutcome<query::QuantileReceipt>,
+    ) -> (i64, u64, u64, u64, u64, u64, usize) {
+        let QueryOutcome::Value(receipt) = outcome else {
+            panic!("expected value")
+        };
+        (
+            receipt.value,
+            receipt.target_rank,
+            receipt.rank_low,
+            receipt.rank_high,
+            receipt.weighted_population,
+            receipt.weighted_rank_error,
+            receipt.retained_samples,
+        )
+    }
+
+    fn cdf_shape(outcome: &QueryOutcome<query::CdfReceipt>) -> (u64, u64, u64, u64, u64) {
+        let QueryOutcome::Value(receipt) = outcome else {
+            panic!("expected value")
+        };
+        (
+            receipt.estimated_count,
+            receipt.count_low,
+            receipt.count_high,
+            receipt.weighted_population,
+            receipt.weighted_rank_error,
+        )
+    }
+
+    fn sources_shape(sources: &[query::SourceReceipt]) -> Vec<(String, u64, u32, u64, usize)> {
+        sources
+            .iter()
+            .map(|source| {
+                (
+                    source.id.display(),
+                    source.rows,
+                    source.partition_weight,
+                    source.rank_error,
+                    source.k,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn migrated_v1_generation_queries_like_a_native_one() {
+        let values: Vec<i64> = (0..1_000).map(|v| v * 3 - 700).collect();
+        let legacy = crate::codec::encode_v1(16, &values).unwrap();
+
+        let mut migrated = Engine::new();
+        let report =
+            migrated.migrate_encoded(vec![migration_request("p", 1, 2, legacy.clone())]);
+        assert_eq!(report.migrated.len(), 1);
+        assert!(report.quarantined.is_empty());
+        let receipt = &report.migrated[0];
+        assert!(receipt.migrated);
+        assert_eq!(receipt.rows, 1_000);
+        migrated
+            .publish(&GenerationId::new("p", 1).unwrap())
+            .unwrap();
+
+        let mut native = Engine::new();
+        let id = GenerationId::new("p", 1).unwrap();
+        let mut dimensions = Dimensions::new();
+        dimensions.insert("region".into(), "p".into());
+        native.create_partition(id.clone(), 16, dimensions, 2).unwrap();
+        native.ingest(&id, &values).unwrap();
+        native.seal(&id).unwrap();
+        native.publish(&id).unwrap();
+
+        for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let left = migrated.quantile(&Selector::new(), fraction).unwrap();
+            let right = native.quantile(&Selector::new(), fraction).unwrap();
+            assert_eq!(quantile_shape(&left), quantile_shape(&right));
+            let (
+                QueryOutcome::Value(left_receipt),
+                QueryOutcome::Value(right_receipt),
+            ) = (left, right)
+            else {
+                panic!("expected values")
+            };
+            assert_eq!(
+                sources_shape(&left_receipt.sources),
+                sources_shape(&right_receipt.sources)
+            );
+            // Provenance is the only intended difference.
+            assert!(left_receipt.sources[0].migrated);
+            assert!(!right_receipt.sources[0].migrated);
+        }
+        assert_eq!(
+            cdf_shape(&migrated.cdf(&Selector::new(), 42).unwrap()),
+            cdf_shape(&native.cdf(&Selector::new(), 42).unwrap())
+        );
+        // The exact reference was replayed from the record, so the contract
+        // check is satisfied, and the sealed bytes are canonical v2.
+        let comparison = migrated.compare_quantile(&Selector::new(), 0.5).unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
+        let generation = migrated.catalog().get(&id).unwrap();
+        assert_eq!(generation.source_format(), crate::codec::Format::V1);
+        let stored = generation.encoded().unwrap().to_vec();
+        let decoded = crate::codec::decode(&stored).unwrap();
+        assert_eq!(decoded.source_format, crate::codec::Format::V2);
+        assert!(!decoded.migrated);
+    }
+
+    #[test]
+    fn migration_quarantines_bad_records_and_keeps_the_good_ones() {
+        let good = crate::codec::encode_v1(8, &[10, 20, 30, 40]).unwrap();
+        let truncated = good[..good.len() - 2].to_vec();
+        let mut corrupt = good.clone();
+        corrupt[10] ^= 0xff;
+        let already_v2 = crate::codec::encode_v2(
+            &crate::sketch::Sketch::from_values(8, 0..50).unwrap(),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new();
+        let report = engine.migrate_encoded(vec![
+            migration_request("good", 1, 1, good),
+            migration_request("truncated", 1, 1, truncated),
+            migration_request("corrupt", 1, 1, corrupt),
+            migration_request("current", 1, 1, already_v2),
+        ]);
+        assert_eq!(report.migrated.len(), 1);
+        assert_eq!(report.migrated[0].id.display(), "good@1");
+        assert_eq!(report.quarantined.len(), 3);
+        let kinds: Vec<_> = report
+            .quarantined
+            .iter()
+            .map(|record| (record.id.display(), record.error.clone()))
+            .collect();
+        assert!(matches!(kinds[0].1, Error::CorruptData(_)));
+        assert_eq!(kinds[0].0, "truncated@1");
+        assert!(matches!(kinds[1].1, Error::CorruptData(_)));
+        assert_eq!(kinds[1].0, "corrupt@1");
+        assert!(matches!(kinds[2].1, Error::InvalidInput(_)));
+        assert_eq!(kinds[2].0, "current@1");
+        // Only the good record reached the catalog and the exact store.
+        assert_eq!(engine.catalog.all_generations().count(), 1);
+        assert!(engine.catalog.get(&GenerationId::new("good", 1).unwrap()).is_some());
+        engine
+            .publish(&GenerationId::new("good", 1).unwrap())
+            .unwrap();
+        let comparison = engine.compare_quantile(&Selector::new(), 0.5).unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
+    }
+
+    #[test]
+    fn mixed_rollup_reports_which_inputs_were_migrated() {
+        let legacy = crate::codec::encode_v1(32, &(0..100).collect::<Vec<_>>()).unwrap();
+        let mut engine = populated_engine();
+        let report = engine.migrate_encoded(vec![migration_request("legacy", 1, 1, legacy)]);
+        assert!(report.quarantined.is_empty());
+        engine
+            .publish(&GenerationId::new("legacy", 1).unwrap())
+            .unwrap();
+        let ids = vec![
+            GenerationId::new("a", 1).unwrap(),
+            GenerationId::new("legacy", 1).unwrap(),
+        ];
+        let receipt = engine.rollup(&ids, TreeShape::Balanced).unwrap();
+        let legacy_source = receipt
+            .sources
+            .iter()
+            .find(|source| source.id.partition == "legacy")
+            .unwrap();
+        assert!(legacy_source.migrated);
+        assert_eq!(legacy_source.source_format, crate::codec::Format::V1);
+        let native_source = receipt
+            .sources
+            .iter()
+            .find(|source| source.id.partition == "a")
+            .unwrap();
+        assert!(!native_source.migrated);
+        // Query sources expose the same provenance.
+        let QueryOutcome::Value(quantile) = engine.quantile(&Selector::new(), 0.5).unwrap()
+        else {
+            panic!("expected value")
+        };
+        let legacy_query_source = quantile
+            .sources
+            .iter()
+            .find(|source| source.id.partition == "legacy")
+            .unwrap();
+        assert!(legacy_query_source.migrated);
+    }
+
+    #[test]
+    fn migrated_engine_survives_a_snapshot_round_trip() {
+        let values: Vec<i64> = (-300..300).collect();
+        let legacy = crate::codec::encode_v1(16, &values).unwrap();
+        let mut engine = Engine::new();
+        engine.migrate_encoded(vec![migration_request("p", 1, 3, legacy)]);
+        engine.publish(&GenerationId::new("p", 1).unwrap()).unwrap();
+        let bytes = engine.snapshot_bytes().unwrap();
+        let reopened = Engine::from_snapshot_bytes(&bytes).unwrap();
+        // Snapshots replay the recovered observations, so the reopened engine
+        // answers identically; the migration provenance itself is not part of
+        // the snapshot format.
+        assert_eq!(
+            quantile_shape(&engine.quantile(&Selector::new(), 0.9).unwrap()),
+            quantile_shape(&reopened.quantile(&Selector::new(), 0.9).unwrap())
+        );
+        let comparison = reopened.compare_quantile(&Selector::new(), 0.5).unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
     }
 }

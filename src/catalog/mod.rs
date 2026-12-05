@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::codec::{decode, encode_v2};
+use crate::codec::{decode, encode_v2, Format};
 use crate::error::{Error, Result};
 use crate::merge::{InputId, MergeInput};
 use crate::sketch::Sketch;
@@ -54,6 +54,7 @@ pub struct Generation {
     state: GenerationState,
     sketch: Sketch,
     encoded: Option<Vec<u8>>,
+    source_format: Format,
 }
 
 impl Generation {
@@ -81,9 +82,36 @@ impl Generation {
         self.encoded.as_deref()
     }
 
+    /// Format of the persisted record this generation was loaded from.  A
+    /// generation built by the current writer reports `Format::V2`.
+    pub fn source_format(&self) -> Format {
+        self.source_format
+    }
+
+    /// True when the generation entered the catalog through migration of a
+    /// legacy v1 record.  The stored bytes are canonical v2 either way; this
+    /// is provenance, not a different live encoding.
+    pub fn migrated(&self) -> bool {
+        self.source_format == Format::V1
+    }
+
     pub fn is_queryable(&self) -> bool {
         self.state == GenerationState::Published
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReceipt {
+    pub id: GenerationId,
+    pub source_format: Format,
+    pub migrated: bool,
+    pub rows: u64,
+    pub source_checksum: u32,
+    pub canonical_len: usize,
+    /// Observations recovered from a v1 record, for callers that keep an
+    /// exact reference store in sync.  `None` for v2 records, whose original
+    /// rows no longer exist in the encoding.
+    pub recovered_values: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,13 +184,77 @@ impl Catalog {
         dimensions: Dimensions,
         weight: u32,
     ) -> Result<()> {
-        validate_dimensions(&dimensions)?;
+        self.check_openable(&id, &dimensions, weight)?;
+        let sketch = Sketch::new(k)?;
+        self.generations.insert(
+            id.clone(),
+            Generation {
+                id,
+                dimensions,
+                weight,
+                state: GenerationState::Mutable,
+                sketch,
+                encoded: None,
+                source_format: Format::V2,
+            },
+        );
+        Ok(())
+    }
+
+    /// Load a persisted v1 or v2 record as a sealed generation.
+    ///
+    /// The record is decoded and validated first; a corrupt or truncated
+    /// record fails here and leaves the catalog untouched, so a batch caller
+    /// can isolate the failure to that record.  The stored bytes are always
+    /// re-encoded as canonical v2 while the generation remembers the format
+    /// it was loaded from, keeping the migration visible as provenance.
+    pub fn import_encoded(
+        &mut self,
+        id: GenerationId,
+        dimensions: Dimensions,
+        weight: u32,
+        bytes: &[u8],
+    ) -> Result<ImportReceipt> {
+        self.check_openable(&id, &dimensions, weight)?;
+        let decoded = decode(bytes)?;
+        let canonical = encode_v2(&decoded.sketch)?;
+        let receipt = ImportReceipt {
+            id: id.clone(),
+            source_format: decoded.source_format,
+            migrated: decoded.migrated,
+            rows: decoded.sketch.count(),
+            source_checksum: decoded.checksum,
+            canonical_len: canonical.len(),
+            recovered_values: decoded.raw_values,
+        };
+        self.generations.insert(
+            id.clone(),
+            Generation {
+                id,
+                dimensions,
+                weight,
+                state: GenerationState::Sealed,
+                sketch: decoded.sketch,
+                encoded: Some(canonical),
+                source_format: decoded.source_format,
+            },
+        );
+        Ok(receipt)
+    }
+
+    fn check_openable(
+        &self,
+        id: &GenerationId,
+        dimensions: &Dimensions,
+        weight: u32,
+    ) -> Result<()> {
+        validate_dimensions(dimensions)?;
         if weight == 0 {
             return Err(Error::InvalidInput(
                 "partition weight must be positive".into(),
             ));
         }
-        if self.generations.contains_key(&id) {
+        if self.generations.contains_key(id) {
             return Err(Error::StateConflict(format!(
                 "generation {} already exists",
                 id.display()
@@ -182,18 +274,6 @@ impl Catalog {
                 )));
             }
         }
-        let sketch = Sketch::new(k)?;
-        self.generations.insert(
-            id.clone(),
-            Generation {
-                id,
-                dimensions,
-                weight,
-                state: GenerationState::Mutable,
-                sketch,
-                encoded: None,
-            },
-        );
         Ok(())
     }
 
@@ -412,7 +492,7 @@ impl Catalog {
                         | GenerationState::Published
                         | GenerationState::Superseded
                 ),
-                source_format: 2,
+                source_format: generation.source_format,
             });
         }
         Ok(result)
@@ -519,5 +599,95 @@ mod tests {
             .unwrap();
         let restored = Catalog::restore(catalog.snapshot()).unwrap();
         assert_eq!(restored, catalog);
+    }
+
+    #[test]
+    fn imported_v1_record_matches_native_generation_byte_for_byte() {
+        let values: Vec<i64> = (0..2_000).map(|v| v * 7 - 5_000).collect();
+        let legacy = crate::codec::encode_v1(16, &values).unwrap();
+
+        let mut migrated = Catalog::new();
+        let receipt = migrated
+            .import_encoded(id("p", 1), Dimensions::new(), 3, &legacy)
+            .unwrap();
+        assert_eq!(receipt.source_format, Format::V1);
+        assert!(receipt.migrated);
+        assert_eq!(receipt.rows, 2_000);
+        assert_eq!(receipt.recovered_values.as_deref(), Some(&values[..]));
+
+        let mut native = Catalog::new();
+        native.create(id("p", 1), 16, Dimensions::new(), 3).unwrap();
+        native.ingest(&id("p", 1), values.iter().copied()).unwrap();
+        native.seal(&id("p", 1), &mut NoopCatalogObserver).unwrap();
+
+        let imported = migrated.get(&id("p", 1)).unwrap();
+        let reference = native.get(&id("p", 1)).unwrap();
+        assert_eq!(imported.state(), GenerationState::Sealed);
+        assert_eq!(imported.source_format(), Format::V1);
+        assert!(imported.migrated());
+        // Sample weights, accumulated error, and the canonical v2 bytes are
+        // exactly what the native writer produces for the same observations.
+        assert_eq!(imported.sketch(), reference.sketch());
+        assert_eq!(imported.encoded(), reference.encoded());
+        assert_eq!(receipt.canonical_len, reference.encoded().unwrap().len());
+        // Snapshot restore revalidates the canonical bytes and keeps the
+        // recorded source format.
+        let restored = Catalog::restore(migrated.snapshot()).unwrap();
+        assert_eq!(restored, migrated);
+        assert!(restored.get(&id("p", 1)).unwrap().migrated());
+    }
+
+    #[test]
+    fn import_accepts_canonical_v2_without_marking_migration() {
+        let sketch = Sketch::from_values(8, 0..500).unwrap();
+        let bytes = encode_v2(&sketch).unwrap();
+        let mut catalog = Catalog::new();
+        let receipt = catalog
+            .import_encoded(id("p", 1), Dimensions::new(), 1, &bytes)
+            .unwrap();
+        assert_eq!(receipt.source_format, Format::V2);
+        assert!(!receipt.migrated);
+        assert_eq!(receipt.recovered_values, None);
+        let generation = catalog.get(&id("p", 1)).unwrap();
+        assert_eq!(generation.encoded(), Some(bytes.as_slice()));
+        assert!(!generation.migrated());
+    }
+
+    #[test]
+    fn corrupt_import_is_rejected_without_touching_the_catalog() {
+        let legacy = crate::codec::encode_v1(8, &[5, 4, 3, 2, 1]).unwrap();
+        let truncated = &legacy[..legacy.len() - 3];
+        let mut catalog = Catalog::new();
+        assert!(matches!(
+            catalog.import_encoded(id("p", 1), Dimensions::new(), 1, truncated),
+            Err(Error::CorruptData(_))
+        ));
+        assert!(catalog.get(&id("p", 1)).is_none());
+        assert_eq!(catalog.all_generations().count(), 0);
+        // A zero-weight request fails validation before any decode happens.
+        assert!(matches!(
+            catalog.import_encoded(id("p", 1), Dimensions::new(), 0, &legacy),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(catalog.all_generations().count(), 0);
+    }
+
+    #[test]
+    fn merge_inputs_carry_the_recorded_source_format() {
+        let mut catalog = Catalog::new();
+        let legacy = crate::codec::encode_v1(16, &[1, 2, 3]).unwrap();
+        catalog
+            .import_encoded(id("legacy", 1), Dimensions::new(), 1, &legacy)
+            .unwrap();
+        catalog.create(id("native", 1), 16, Dimensions::new(), 1).unwrap();
+        catalog.ingest(&id("native", 1), [4, 5, 6]).unwrap();
+        catalog
+            .seal(&id("native", 1), &mut NoopCatalogObserver)
+            .unwrap();
+        let inputs = catalog
+            .merge_inputs(&[id("legacy", 1), id("native", 1)])
+            .unwrap();
+        assert_eq!(inputs[0].source_format, Format::V1);
+        assert_eq!(inputs[1].source_format, Format::V2);
     }
 }

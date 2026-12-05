@@ -5,7 +5,7 @@ use rollupzip::catalog::{Dimensions, GenerationId};
 use rollupzip::merge::TreeShape;
 use rollupzip::query::{EmptyReason, QueryOutcome, Selector};
 use rollupzip::reference::ContractStatus;
-use rollupzip::service::Engine;
+use rollupzip::service::{Engine, MigrationRequest};
 use rollupzip::{Error, Result};
 
 fn main() {
@@ -57,6 +57,7 @@ fn dispatch(engine: &mut Engine, line: &str) -> Result<String> {
         "ADD" => command_add(engine, &fields[1..]),
         "SEAL" => command_seal(engine, &fields[1..]),
         "PUBLISH" => command_publish(engine, &fields[1..]),
+        "MIGRATE" => command_migrate(engine, &fields[1..]),
         "QUANTILE" => command_quantile(engine, &fields[1..]),
         "CDF" => command_cdf(engine, &fields[1..]),
         "COMPARE" => command_compare(engine, &fields[1..]),
@@ -64,7 +65,7 @@ fn dispatch(engine: &mut Engine, line: &str) -> Result<String> {
         "SNAPSHOT" => command_snapshot(engine, &fields[1..]),
         "OPEN" => command_open(engine, &fields[1..]),
         "INSPECT" => command_inspect(engine, &fields[1..]),
-        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,QUANTILE,CDF,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
+        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,MIGRATE,QUANTILE,CDF,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
         other => Err(Error::InvalidInput(format!("unknown command {other}"))),
     }
 }
@@ -138,6 +139,41 @@ fn command_publish(engine: &mut Engine, fields: &[String]) -> Result<String> {
         receipt.rows,
         receipt.weight,
         receipt.encoded_len
+    ))
+}
+
+fn command_migrate(engine: &mut Engine, fields: &[String]) -> Result<String> {
+    if fields.len() < 4 {
+        return Err(Error::InvalidInput(
+            "MIGRATE requires partition generation weight hex-record [key=value ...]".into(),
+        ));
+    }
+    let id = parse_id(&fields[0], &fields[1])?;
+    let weight = parse_u32(&fields[2], "weight")?;
+    let bytes = parse_hex(&fields[3])?;
+    let dimensions = parse_pairs(&fields[4..])?;
+    let request = MigrationRequest {
+        id: id.clone(),
+        dimensions,
+        weight,
+        bytes,
+    };
+    let mut report = engine.migrate_encoded(vec![request]);
+    if let Some(quarantined) = report.quarantined.pop() {
+        return Err(quarantined.error);
+    }
+    let receipt = report
+        .migrated
+        .pop()
+        .ok_or_else(|| Error::StateConflict("migration produced no outcome".into()))?;
+    Ok(format!(
+        "action=migrate id={} source={} migrated={} rows={} canonical_bytes={} checksum={:08x}",
+        receipt.id.display(),
+        receipt.source_format.label(),
+        receipt.migrated,
+        receipt.rows,
+        receipt.canonical_len,
+        receipt.source_checksum
     ))
 }
 
@@ -248,8 +284,14 @@ fn command_rollup(engine: &Engine, fields: &[String]) -> Result<String> {
         ids.push(parse_id(&pair[0], &pair[1])?);
     }
     let receipt = engine.rollup(&ids, shape)?;
+    let migrated: Vec<_> = receipt
+        .sources
+        .iter()
+        .filter(|source| source.migrated)
+        .map(|source| source.id.stable_name())
+        .collect();
     Ok(format!(
-        "action=rollup plan={} root={} tree={} inputs={} k={} rows={} error={} nodes={}",
+        "action=rollup plan={} root={} tree={} inputs={} k={} rows={} error={} nodes={} migrated={}",
         receipt.plan_id,
         receipt.root,
         receipt.tree_fingerprint,
@@ -262,7 +304,12 @@ fn command_rollup(engine: &Engine, fields: &[String]) -> Result<String> {
         receipt.sketch.k(),
         receipt.sketch.count(),
         receipt.sketch.rank_error(),
-        receipt.nodes.len()
+        receipt.nodes.len(),
+        if migrated.is_empty() {
+            "none".into()
+        } else {
+            migrated.join(",")
+        }
     ))
 }
 
@@ -357,6 +404,20 @@ fn parse_values(field: &str) -> Result<Vec<i64>> {
     field
         .split(',')
         .map(|value| parse_i64(value, "observation"))
+        .collect()
+}
+
+fn parse_hex(field: &str) -> Result<Vec<u8>> {
+    if field.is_empty() || field.len() % 2 != 0 {
+        return Err(Error::InvalidInput(format!(
+            "hex record must have an even number of digits: {field:?}"
+        )));
+    }
+    (0..field.len() / 2)
+        .map(|index| {
+            u8::from_str_radix(&field[index * 2..index * 2 + 2], 16)
+                .map_err(|_| Error::InvalidInput(format!("invalid hex record: {field:?}")))
+        })
         .collect()
 }
 
@@ -495,5 +556,58 @@ mod tests {
         dispatch(&mut engine, "PUBLISH west 1").unwrap();
         let output = dispatch(&mut engine, "COMPARE QUANTILE 0.5 region=west").unwrap();
         assert!(output.contains("status=satisfied"));
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn migrate_command_loads_legacy_record_and_rollup_shows_provenance() {
+        let legacy = rollupzip::codec::encode_v1(8, &[5, 1, 4, 1, 5, 9, 2, 6]).unwrap();
+        let mut engine = Engine::new();
+        let output = dispatch(
+            &mut engine,
+            &format!("MIGRATE legacy 1 1 {} region=west", to_hex(&legacy)),
+        )
+        .unwrap();
+        assert!(output.contains("source=v1"));
+        assert!(output.contains("migrated=true"));
+        assert!(output.contains("rows=8"));
+        dispatch(&mut engine, "PUBLISH legacy 1").unwrap();
+        let query = dispatch(&mut engine, "QUANTILE 0.5 region=west").unwrap();
+        assert!(query.contains("outcome=value"));
+        assert!(query.contains("sources=legacy@1"));
+
+        dispatch(&mut engine, "CREATE native 1 8 1 region=west").unwrap();
+        dispatch(&mut engine, "ADD native 1 100,101,102").unwrap();
+        dispatch(&mut engine, "SEAL native 1").unwrap();
+        dispatch(&mut engine, "PUBLISH native 1").unwrap();
+        let rollup = dispatch(&mut engine, "ROLLUP BALANCED legacy 1 native 1").unwrap();
+        assert!(rollup.contains("inputs=legacy@1,native@1"));
+        assert!(rollup.contains("migrated=legacy@1"));
+    }
+
+    #[test]
+    fn migrate_command_isolates_corrupt_records() {
+        let legacy = rollupzip::codec::encode_v1(8, &[3, 1, 4]).unwrap();
+        let truncated = &legacy[..legacy.len() - 2];
+        let mut engine = Engine::new();
+        let error = dispatch(
+            &mut engine,
+            &format!("MIGRATE bad 1 1 {}", to_hex(truncated)),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::CorruptData(_)));
+        // The failed record left nothing behind; the engine still works.
+        let error = dispatch(&mut engine, "INSPECT bad 1").unwrap_err();
+        assert!(matches!(error, Error::NotFound(_)));
+        let output = dispatch(
+            &mut engine,
+            &format!("MIGRATE good 1 1 {}", to_hex(&legacy)),
+        )
+        .unwrap();
+        assert!(output.contains("migrated=true"));
+        assert!(dispatch(&mut engine, "MIGRATE odd 1 1 abc").is_err());
     }
 }
