@@ -154,6 +154,28 @@ impl Engine {
         query::cdf(&self.catalog, selector, value)
     }
 
+    /// Decide whether at least `target` of the weighted population does not
+    /// exceed `threshold`.  Approximate sketch intervals answer first; raw
+    /// rows from the exact store are read only while the composed interval
+    /// straddles the required count, for at most `read_budget` sources.
+    pub fn ratio(
+        &self,
+        selector: &Selector,
+        threshold: i64,
+        target: query::RatioTarget,
+        read_budget: u64,
+    ) -> Result<QueryOutcome<query::RatioReceipt>> {
+        let reference = &self.reference;
+        query::ratio(
+            &self.catalog,
+            selector,
+            threshold,
+            target,
+            read_budget,
+            move |id| reference.cdf_for(id, threshold),
+        )
+    }
+
     pub fn compare_quantile(&self, selector: &Selector, fraction: f64) -> Result<CompareReceipt> {
         let QueryOutcome::Value(approximate) = self.quantile(selector, fraction)? else {
             return Err(Error::EmptyPopulation);
@@ -582,5 +604,62 @@ mod tests {
         let receipt = engine.rollup(&ids, TreeShape::Balanced).unwrap();
         assert_eq!(receipt.sketch.count(), 400);
         assert_eq!(receipt.input_ids.len(), 2);
+    }
+
+    #[test]
+    fn ratio_reads_raw_rows_only_when_interval_straddles() {
+        let mut engine = Engine::new();
+        let exact_id = GenerationId::new("exact", 1).unwrap();
+        engine
+            .create_partition(exact_id.clone(), 8, Dimensions::new(), 1)
+            .unwrap();
+        engine.ingest(&exact_id, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        engine.seal(&exact_id).unwrap();
+        engine.publish(&exact_id).unwrap();
+        let fuzzy_id = GenerationId::new("fuzzy", 1).unwrap();
+        engine
+            .create_partition(fuzzy_id.clone(), 8, Dimensions::new(), 1)
+            .unwrap();
+        engine.ingest(&fuzzy_id, &(0..16).collect::<Vec<_>>()).unwrap();
+        engine.seal(&fuzzy_id).unwrap();
+        engine.publish(&fuzzy_id).unwrap();
+
+        // The interval 12..20 of 24 proves a 1/2 target without any raw read.
+        let decided = match engine
+            .ratio(&Selector::new(), 7, query::RatioTarget::new(1, 2).unwrap(), 0)
+            .unwrap()
+        {
+            QueryOutcome::Value(receipt) => receipt,
+            other => panic!("expected value, got {other:?}"),
+        };
+        assert_eq!(decided.verdict, query::RatioVerdict::Met);
+        assert_eq!(decided.raw_reads, 0);
+
+        // A 2/3 target needs 16 and straddles the interval: one raw read of
+        // the fuzzy source resolves it and agrees with the exact store.
+        let resolved = match engine
+            .ratio(&Selector::new(), 7, query::RatioTarget::new(2, 3).unwrap(), 1)
+            .unwrap()
+        {
+            QueryOutcome::Value(receipt) => receipt,
+            other => panic!("expected value, got {other:?}"),
+        };
+        assert_eq!(resolved.verdict, query::RatioVerdict::Met);
+        assert_eq!(resolved.raw_reads, 1);
+        assert_eq!((resolved.count_low, resolved.count_high), (16, 16));
+        let exact = engine.reference().cdf(&Selector::new(), 7).unwrap();
+        assert_eq!(resolved.count_low, exact.count);
+
+        // Without budget the same straddle stays uncertain.
+        let uncertain = match engine
+            .ratio(&Selector::new(), 7, query::RatioTarget::new(2, 3).unwrap(), 0)
+            .unwrap()
+        {
+            QueryOutcome::Value(receipt) => receipt,
+            other => panic!("expected value, got {other:?}"),
+        };
+        assert_eq!(uncertain.verdict, query::RatioVerdict::Uncertain);
+        assert_eq!(uncertain.raw_reads, 0);
+        assert_eq!(uncertain.catalog_revision, engine.catalog().revision());
     }
 }

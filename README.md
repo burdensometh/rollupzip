@@ -32,5 +32,9 @@ Each retained sample at compactor level `L` represents `2^L` rows. Compaction ad
 
 Only published generations participate in queries. Mutable and sealed generations remain invisible, superseded generations remain addressable for explicit rollups, and selectors bind the current catalog revision. A snapshot replays publication generations and verifies its checksum before becoming visible.
 
+## Ratio attainment
+
+`RATIO threshold target budget [selectors]` decides whether at least the target proportion (`0.99` or `99/100`) of weighted observations does not exceed the threshold. The composed CDF interval answers first and raw rows are read only while that interval straddles the required count — at most `budget` sources, widest interval first, each at most once. An exhausted budget reports `uncertain`. Values equal to the threshold are included, all evidence comes from one catalog revision, and a population overflow is an error rather than a verdict.
+
 See [docs/protocol.md](docs/protocol.md) for the complete protocol and [samples/demo.rz](samples/demo.rz) for a replayable scenario.
 

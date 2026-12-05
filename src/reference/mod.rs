@@ -187,6 +187,21 @@ impl ExactStore {
         })
     }
 
+    /// Exact count of observations not exceeding `value` in one generation.
+    /// Values equal to `value` are included.  This is the raw-row read a ratio
+    /// query spends its budget on.
+    pub fn cdf_for(&self, id: &GenerationId, value: i64) -> Result<u64> {
+        let generation = self
+            .generations
+            .get(id)
+            .ok_or_else(|| Error::NotFound(format!("exact {}", id.display())))?;
+        Ok(generation
+            .values
+            .iter()
+            .filter(|candidate| **candidate <= value)
+            .count() as u64)
+    }
+
     pub fn compare_quantile(
         &self,
         selector: &Selector,

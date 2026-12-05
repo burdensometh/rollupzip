@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Write};
 
 use rollupzip::catalog::{Dimensions, GenerationId};
 use rollupzip::merge::TreeShape;
-use rollupzip::query::{EmptyReason, QueryOutcome, Selector};
+use rollupzip::query::{EmptyReason, QueryOutcome, RatioEvidence, RatioTarget, RatioVerdict, Selector};
 use rollupzip::reference::ContractStatus;
 use rollupzip::service::Engine;
 use rollupzip::{Error, Result};
@@ -59,12 +59,13 @@ fn dispatch(engine: &mut Engine, line: &str) -> Result<String> {
         "PUBLISH" => command_publish(engine, &fields[1..]),
         "QUANTILE" => command_quantile(engine, &fields[1..]),
         "CDF" => command_cdf(engine, &fields[1..]),
+        "RATIO" => command_ratio(engine, &fields[1..]),
         "COMPARE" => command_compare(engine, &fields[1..]),
         "ROLLUP" => command_rollup(engine, &fields[1..]),
         "SNAPSHOT" => command_snapshot(engine, &fields[1..]),
         "OPEN" => command_open(engine, &fields[1..]),
         "INSPECT" => command_inspect(engine, &fields[1..]),
-        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,QUANTILE,CDF,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
+        "HELP" => Ok("commands=CREATE,ADD,SEAL,PUBLISH,QUANTILE,CDF,RATIO,COMPARE,ROLLUP,SNAPSHOT,OPEN,INSPECT,QUIT".into()),
         other => Err(Error::InvalidInput(format!("unknown command {other}"))),
     }
 }
@@ -189,6 +190,57 @@ fn command_cdf(engine: &Engine, fields: &[String]) -> Result<String> {
             receipt.sources.iter().map(|source| source.id.display()).collect::<Vec<_>>().join(","),
             receipt.catalog_revision
         )),
+    }
+}
+
+fn command_ratio(engine: &Engine, fields: &[String]) -> Result<String> {
+    if fields.len() < 3 {
+        return Err(Error::InvalidInput(
+            "RATIO requires threshold target budget [selectors]".into(),
+        ));
+    }
+    let threshold = parse_i64(&fields[0], "ratio threshold")?;
+    let target = RatioTarget::parse(&fields[1])?;
+    let budget = parse_u64(&fields[2], "read budget")?;
+    let selector = parse_selector(&fields[3..])?;
+    match engine.ratio(&selector, threshold, target, budget)? {
+        QueryOutcome::Empty {
+            reason,
+            catalog_revision,
+        } => Ok(format!(
+            "action=ratio outcome=empty reason={} revision={catalog_revision}",
+            empty_reason(reason)
+        )),
+        QueryOutcome::Value(receipt) => {
+            let sources = receipt
+                .sources
+                .iter()
+                .map(|source| match source.evidence {
+                    RatioEvidence::Approximate { low, high } => {
+                        format!("{}:approx={}..{}", source.id.display(), low, high)
+                    }
+                    RatioEvidence::Exact { count } => {
+                        format!("{}:exact={}", source.id.display(), count)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(
+                "action=ratio outcome=value verdict={} threshold={} target={}/{} required={} count={}..{} population={} reads={} budget={} sources={} revision={}",
+                ratio_verdict(receipt.verdict),
+                receipt.threshold,
+                receipt.target.numerator(),
+                receipt.target.denominator(),
+                receipt.target_count,
+                receipt.count_low,
+                receipt.count_high,
+                receipt.weighted_population,
+                receipt.raw_reads,
+                receipt.read_budget,
+                sources,
+                receipt.catalog_revision
+            ))
+        }
     }
 }
 
@@ -450,6 +502,14 @@ fn empty_reason(reason: EmptyReason) -> &'static str {
     }
 }
 
+fn ratio_verdict(verdict: RatioVerdict) -> &'static str {
+    match verdict {
+        RatioVerdict::Met => "met",
+        RatioVerdict::NotMet => "not-met",
+        RatioVerdict::Uncertain => "uncertain",
+    }
+}
+
 fn contract_status(status: ContractStatus) -> &'static str {
     match status {
         ContractStatus::Satisfied => "satisfied",
@@ -495,5 +555,25 @@ mod tests {
         dispatch(&mut engine, "PUBLISH west 1").unwrap();
         let output = dispatch(&mut engine, "COMPARE QUANTILE 0.5 region=west").unwrap();
         assert!(output.contains("status=satisfied"));
+    }
+
+    #[test]
+    fn ratio_command_decides_from_intervals_without_reads() {
+        let mut engine = Engine::new();
+        dispatch(&mut engine, "CREATE a 1 8 1").unwrap();
+        dispatch(&mut engine, "ADD a 1 1,2,3,4,5,6,7,8").unwrap();
+        dispatch(&mut engine, "SEAL a 1").unwrap();
+        dispatch(&mut engine, "PUBLISH a 1").unwrap();
+        let output = dispatch(&mut engine, "RATIO 4 0.5 0").unwrap();
+        assert!(output.contains("verdict=met"));
+        assert!(output.contains("target=1/2"));
+        assert!(output.contains("required=4"));
+        assert!(output.contains("reads=0"));
+        let output = dispatch(&mut engine, "RATIO 4 3/4 0").unwrap();
+        assert!(output.contains("verdict=not-met"));
+        let output = dispatch(&mut engine, "RATIO 4 0.5 0 region=west").unwrap();
+        assert!(output.contains("outcome=empty reason=no-matching-partition"));
+        let output = dispatch(&mut engine, "RATIO 4 1.5 0").unwrap_err();
+        assert!(matches!(output, Error::InvalidInput(_)));
     }
 }

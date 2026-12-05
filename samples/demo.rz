@@ -13,6 +13,7 @@ SEAL east 1
 PUBLISH east 1
 QUANTILE 0.5 region=west class=latency
 CDF 85 region=west class=latency
+RATIO 85 0.5 2 region=west class=latency
 COMPARE QUANTILE 0.5 region=west class=latency
 COMPARE CDF 85 region=west class=latency
 ROLLUP BALANCED west-a 1 west-b 1 east 1
