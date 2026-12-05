@@ -131,13 +131,14 @@ impl Sketch {
                 break;
             }
         }
-        let error = self.rank_error();
+        let (rank_low, rank_high) =
+            value_rank_interval(&samples, chosen, self.rank_error(), self.count)?;
         Ok(Quantile {
             fraction,
             value: chosen,
             target_rank: target,
-            rank_low: target.saturating_sub(error).max(1),
-            rank_high: target.saturating_add(error).min(self.count),
+            rank_low,
+            rank_high,
             population: self.count,
             retained: self.retained_len(),
         })
@@ -359,6 +360,59 @@ pub fn target_rank(population: u64, fraction: f64) -> u64 {
     ((fraction * (population - 1) as f64).floor() as u64) + 1
 }
 
+/// Closed, endpoint-inclusive rank interval that is guaranteed to cover every
+/// legal rank the returned `value` may occupy in the exact weighted data.
+///
+/// Ranks use the same 1-based, endpoint-inclusive convention as
+/// [`target_rank`]: among the exact observations sorted ascending, the legal
+/// ranks of `value` are the block from `(count of observations < value) + 1`
+/// through `count of observations <= value`.  When `value` repeats, that block
+/// spans several ranks, which a single target rank cannot express.
+///
+/// The retained samples only approximate the exact data, so the block edges
+/// are estimated from the represented sample weights and then widened by the
+/// conservative `rank_error` budget.  The lower edge is the represented mass
+/// strictly below `value` minus the error; the upper edge is the represented
+/// mass up to and including `value` plus the error.  Both are clamped to the
+/// valid rank domain `1..=population`.  `samples` must be sorted by value.
+pub fn value_rank_interval(
+    samples: &[(i64, u64)],
+    value: i64,
+    rank_error: u64,
+    population: u64,
+) -> Result<(u64, u64)> {
+    let mut estimated_below = 0u64;
+    let mut estimated_through = 0u64;
+    for (candidate, weight) in samples {
+        if *candidate < value {
+            estimated_below = estimated_below
+                .checked_add(*weight)
+                .ok_or(Error::Overflow("sample rank"))?;
+            estimated_through = estimated_through
+                .checked_add(*weight)
+                .ok_or(Error::Overflow("sample rank"))?;
+        } else if *candidate == value {
+            estimated_through = estimated_through
+                .checked_add(*weight)
+                .ok_or(Error::Overflow("sample rank"))?;
+        }
+    }
+    let rank_low = estimated_below.saturating_sub(rank_error).max(1);
+    // Clamp after adding the error so the maximum retained value still reaches
+    // the top rank.  If the value is absent from the retained samples it can
+    // only be bracketed between adjacent observations, in which case the lower
+    // edge already pins a meaningful singleton rank.
+    let rank_high = if estimated_through == 0 {
+        rank_low
+    } else {
+        estimated_through
+            .saturating_add(rank_error)
+            .min(population)
+            .max(rank_low)
+    };
+    Ok((rank_low, rank_high))
+}
+
 fn validate_k(k: usize) -> Result<()> {
     if !(MIN_K..=MAX_K).contains(&k) {
         return Err(Error::InvalidConfig(format!(
@@ -392,8 +446,38 @@ mod tests {
         let median = sketch.quantile(0.5).unwrap();
         assert_eq!(median.value, 4);
         assert_eq!(median.target_rank, 3);
-        assert_eq!(median.rank_low, 3);
+        // Value 4 is the minimum and repeats, occupying exact ranks 1..=3.
+        // With no compaction the error budget is zero, so the closed interval
+        // is the exact legal rank block rather than a target singleton.
+        assert_eq!(median.rank_low, 1);
         assert_eq!(median.rank_high, 3);
+    }
+
+    #[test]
+    fn duplicate_block_is_covered_without_compaction_error() {
+        // Staying within capacity means rank_error stays zero, yet a repeated
+        // value spans many exact ranks.  The interval must cover the whole
+        // endpoint-inclusive block instead of collapsing to the target rank.
+        let mut raw = vec![7i64; 64];
+        raw.push(100);
+        let sketch = Sketch::from_values(128, raw).unwrap();
+        assert_eq!(sketch.rank_error(), 0);
+        assert_eq!(sketch.count(), 65);
+        // Every fraction whose target lands on the repeated value gets the
+        // full legal rank block of value 7.
+        for fraction in [0.0, 0.1, 0.5, 0.9] {
+            let quantile = sketch.quantile(fraction).unwrap();
+            assert_eq!(quantile.value, 7);
+            assert_eq!(quantile.rank_low, 1);
+            assert_eq!(quantile.rank_high, 64);
+        }
+        // The top fraction reaches the distinct tail value.  Its true rank is
+        // the singleton 65; with zero error the estimate brackets it as
+        // [64, 65], which still covers the legal rank.
+        let top = sketch.quantile(1.0).unwrap();
+        assert_eq!(top.value, 100);
+        assert!(top.rank_low <= 65 && 65 <= top.rank_high);
+        assert_eq!(top.rank_high, 65);
     }
 
     #[test]

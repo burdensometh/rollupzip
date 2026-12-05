@@ -583,4 +583,117 @@ mod tests {
         assert_eq!(receipt.sketch.count(), 400);
         assert_eq!(receipt.input_ids.len(), 2);
     }
+
+    /// Deterministic PRNG so the property test is reproducible offline.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0 = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            self.0
+        }
+        fn range(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next() % bound
+            }
+        }
+    }
+
+    #[test]
+    fn quantile_intervals_cover_exact_duplicate_rank_blocks() {
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        let mut checks = 0usize;
+        let mut widest_block = 0u64;
+
+        for _ in 0..40u32 {
+            let mut engine = Engine::new();
+            let partition_count = 1 + rng.range(3) as usize;
+            let mut filtered_region = String::new();
+            for index in 0..partition_count {
+                let id = GenerationId::new(format!("part{index}"), 1).unwrap();
+                let k = [8usize, 16, 32, 64][rng.range(4) as usize];
+                let weight = 1 + rng.range(5) as u32;
+                let region = format!("r{}", rng.range(3));
+                if index == 0 {
+                    filtered_region = region.clone();
+                }
+                let mut dimensions = Dimensions::new();
+                dimensions.insert("region".into(), region);
+                engine
+                    .create_partition(id.clone(), k, dimensions, weight)
+                    .unwrap();
+
+                let rows = 1 + rng.range(1_500) as usize;
+                let alphabet = 1 + rng.range(12) as i64;
+                let values: Vec<i64> = (0..rows)
+                    .map(|_| {
+                        if rng.range(10) < 7 {
+                            rng.range(alphabet.max(1) as u64) as i64 - alphabet / 2
+                        } else {
+                            rng.range(200) as i64 - 100
+                        }
+                    })
+                    .collect();
+                engine.ingest(&id, &values).unwrap();
+                engine.seal(&id).unwrap();
+                engine.publish(&id).unwrap();
+            }
+
+            let selectors = [
+                Selector::new(),
+                Selector::new()
+                    .with_equal("region", filtered_region)
+                    .unwrap(),
+            ];
+            for selector in selectors {
+                let mut fraction = 0.0f64;
+                while fraction <= 1.0 {
+                    let query_fraction = fraction.min(1.0);
+                    let QueryOutcome::Value(receipt) =
+                        engine.quantile(&selector, query_fraction).unwrap()
+                    else {
+                        fraction += 0.1;
+                        continue;
+                    };
+                    let comparison = engine
+                        .reference()
+                        .compare_quantile(&selector, &receipt)
+                        .unwrap();
+                    assert_eq!(comparison.status, ContractStatus::Satisfied);
+                    // The full endpoint-inclusive exact block must be covered.
+                    assert!(
+                        comparison.published_rank_low <= comparison.exact_rank_of_approximate_low
+                            && comparison.exact_rank_of_approximate_high
+                                <= comparison.published_rank_high,
+                        "exact [{},{}] not covered by [{},{}]",
+                        comparison.exact_rank_of_approximate_low,
+                        comparison.exact_rank_of_approximate_high,
+                        comparison.published_rank_low,
+                        comparison.published_rank_high
+                    );
+                    // Unified convention: target rank stays inside the interval.
+                    assert!(receipt.rank_low <= receipt.target_rank);
+                    assert!(receipt.target_rank <= receipt.rank_high);
+                    assert!(receipt.rank_low >= 1);
+                    assert!(receipt.rank_high <= receipt.weighted_population);
+                    widest_block = widest_block.max(
+                        comparison.exact_rank_of_approximate_high
+                            - comparison.exact_rank_of_approximate_low
+                            + 1,
+                    );
+                    checks += 1;
+                    fraction += 0.1;
+                }
+            }
+        }
+        assert!(checks > 100);
+        assert!(
+            widest_block > 1,
+            "workload must exercise repeated-value rank blocks"
+        );
+    }
 }

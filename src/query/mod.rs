@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::catalog::{Catalog, Dimensions, Generation, GenerationId, GenerationState};
 use crate::error::{Error, Result};
-use crate::sketch::target_rank;
+use crate::sketch::{target_rank, value_rank_interval};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Selector {
@@ -147,14 +147,18 @@ pub fn quantile(
             break;
         }
     }
+    let (rank_low, rank_high) = value_rank_interval(
+        &aggregate.samples,
+        chosen,
+        aggregate.rank_error,
+        aggregate.population,
+    )?;
     Ok(QueryOutcome::Value(QuantileReceipt {
         fraction,
         value: chosen,
         target_rank: target,
-        rank_low: target.saturating_sub(aggregate.rank_error).max(1),
-        rank_high: target
-            .saturating_add(aggregate.rank_error)
-            .min(aggregate.population),
+        rank_low,
+        rank_high,
         weighted_population: aggregate.population,
         weighted_rank_error: aggregate.rank_error,
         retained_samples: aggregate.samples.len(),
@@ -347,6 +351,59 @@ mod tests {
             quantile(&catalog, &Selector::new(), 0.5).unwrap(),
             QueryOutcome::Empty {
                 reason: EmptyReason::MatchingGenerationNotPublished,
+                catalog_revision: 0
+            }
+        );
+    }
+
+    #[test]
+    fn weighted_duplicate_block_gets_a_covering_rank_interval() {
+        let mut catalog = Catalog::new();
+        // Each partition fits inside its capacity (no compaction, zero sketch
+        // error), but weights and a repeated value create a wide exact rank
+        // block.  The interval must cover the whole block, endpoint-inclusive.
+        let dup = GenerationId::new("dup", 1).unwrap();
+        let mut dup_dims = Dimensions::new();
+        dup_dims.insert("region".into(), "west".into());
+        catalog.create(dup.clone(), 64, dup_dims, 3).unwrap();
+        let mut dup_values = vec![7i64; 40];
+        dup_values.push(100);
+        catalog.ingest(&dup, dup_values).unwrap();
+        catalog.seal(&dup, &mut NoopCatalogObserver).unwrap();
+        catalog.publish(&dup, &mut NoopCatalogObserver).unwrap();
+
+        let tail = GenerationId::new("tail", 1).unwrap();
+        let mut tail_dims = Dimensions::new();
+        tail_dims.insert("region".into(), "east".into());
+        catalog.create(tail.clone(), 64, tail_dims, 1).unwrap();
+        catalog.ingest(&tail, 200..210).unwrap();
+        catalog.seal(&tail, &mut NoopCatalogObserver).unwrap();
+        catalog.publish(&tail, &mut NoopCatalogObserver).unwrap();
+
+        // Weighted population: dup has 41 rows * weight 3 = 123, tail 10.
+        let selector = Selector::new().with_equal("region", "west").unwrap();
+        let QueryOutcome::Value(receipt) = quantile(&catalog, &selector, 0.5).unwrap() else {
+            panic!("expected value");
+        };
+        assert_eq!(receipt.value, 7);
+        assert_eq!(receipt.weighted_population, 123);
+        // Value 7 repeats 40 times at weight 3 -> exact ranks 1..=120.
+        assert_eq!(receipt.rank_low, 1);
+        assert_eq!(receipt.rank_high, 120);
+        // The target rank still follows the unified endpoint-inclusive rule.
+        assert_eq!(receipt.target_rank, target_rank(123, 0.5));
+        assert!(
+            receipt.rank_low <= receipt.target_rank && receipt.target_rank <= receipt.rank_high
+        );
+    }
+
+    #[test]
+    fn empty_population_keeps_explicit_empty_outcome() {
+        let catalog = Catalog::new();
+        assert_eq!(
+            quantile(&catalog, &Selector::new(), 0.5).unwrap(),
+            QueryOutcome::Empty {
+                reason: EmptyReason::NoMatchingPartition,
                 catalog_revision: 0
             }
         );

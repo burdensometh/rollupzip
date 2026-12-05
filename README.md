@@ -30,6 +30,8 @@ QUIT
 
 Each retained sample at compactor level `L` represents `2^L` rows. Compaction adds a conservative rank-error contribution. Quantile receipts contain the target rank and a closed interval; CDF receipts contain an estimated count and a closed interval. Partition weights multiply represented rows and the corresponding error contribution. This is a deterministic bound, not a probabilistic confidence percentage.
 
+Quantile ranks use one unified 1-based, endpoint-inclusive convention. The closed interval is anchored to the returned value: it spans the represented weighted mass below the value through the mass up to and including it, widened by the conservative error budget, so it covers every legal rank the value occupies in the exact data. A value that repeats densely therefore reports a wide rank block rather than a single target rank; the exact comparison only passes when the whole endpoint-inclusive block is covered.
+
 Only published generations participate in queries. Mutable and sealed generations remain invisible, superseded generations remain addressable for explicit rollups, and selectors bind the current catalog revision. A snapshot replays publication generations and verifies its checksum before becoming visible.
 
 See [docs/protocol.md](docs/protocol.md) for the complete protocol and [samples/demo.rz](samples/demo.rz) for a replayable scenario.

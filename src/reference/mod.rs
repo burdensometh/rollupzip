@@ -204,7 +204,11 @@ impl ExactStore {
             ContractStatus::SourceSetMismatch
         } else {
             let (low, high) = self.rank_range(selector, approximate.value)?;
-            if high < approximate.rank_low || low > approximate.rank_high {
+            // The published closed interval must cover every legal rank the
+            // approximate value occupies in the exact data, not merely overlap
+            // it.  Dense duplicates produce a wide legal rank block, so a
+            // target-centered singleton interval correctly fails this check.
+            if low < approximate.rank_low || high > approximate.rank_high {
                 ContractStatus::RankOutsidePublishedInterval
             } else {
                 ContractStatus::Satisfied
@@ -319,5 +323,75 @@ mod tests {
         assert_eq!(median.population, 8);
         assert_eq!(median.value, 100);
         assert_eq!(store.cdf(&Selector::new(), 100).unwrap().count, 5);
+    }
+
+    #[test]
+    fn rank_range_spans_the_full_duplicate_block() {
+        let mut store = ExactStore::new();
+        let id = GenerationId::new("dup", 1).unwrap();
+        store.create(id.clone(), Dimensions::new(), 1).unwrap();
+        let mut raw = vec![7i64; 64];
+        raw.push(100);
+        store.ingest(&id, raw).unwrap();
+        store.seal(&id).unwrap();
+        store.publish(&id).unwrap();
+        // Endpoint-inclusive legal ranks of value 7 are 1..=64.
+        assert_eq!(store.rank_range(&Selector::new(), 7).unwrap(), (1, 64));
+        // A value absent from the exact data collapses to its insertion rank.
+        assert_eq!(store.rank_range(&Selector::new(), 50).unwrap(), (65, 65));
+    }
+
+    #[test]
+    fn comparison_demands_full_coverage_not_just_intersection() {
+        let mut store = ExactStore::new();
+        let id = GenerationId::new("dup", 1).unwrap();
+        store.create(id.clone(), Dimensions::new(), 1).unwrap();
+        let mut raw = vec![7i64; 64];
+        raw.push(100);
+        store.ingest(&id, raw).unwrap();
+        store.seal(&id).unwrap();
+        store.publish(&id).unwrap();
+
+        let selector = Selector::new();
+        let exact = store.quantile(&selector, 0.5).unwrap();
+        let base = QuantileReceipt {
+            fraction: 0.5,
+            value: exact.value,
+            target_rank: exact.target_rank,
+            rank_low: 1,
+            rank_high: 65,
+            weighted_population: exact.population,
+            weighted_rank_error: 0,
+            retained_samples: 65,
+            catalog_revision: 0,
+            sources: exact
+                .sources
+                .iter()
+                .map(|id| crate::query::SourceReceipt {
+                    id: id.clone(),
+                    rows: 65,
+                    partition_weight: 1,
+                    rank_error: 0,
+                    k: 64,
+                })
+                .collect(),
+        };
+
+        // A covering interval is satisfied.
+        let covering = store.compare_quantile(&selector, &base).unwrap();
+        assert_eq!(covering.status, ContractStatus::Satisfied);
+
+        // An interval that merely overlaps but does not cover the full
+        // duplicate block must be rejected.
+        let mut intersecting = base.clone();
+        intersecting.rank_low = 30;
+        intersecting.rank_high = 40;
+        assert_eq!(
+            store
+                .compare_quantile(&selector, &intersecting)
+                .unwrap()
+                .status,
+            ContractStatus::RankOutsidePublishedInterval
+        );
     }
 }

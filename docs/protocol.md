@@ -20,3 +20,10 @@ Tokens are separated by spaces. Double quotes preserve spaces and backslash esca
 
 An empty query distinguishes no matching partition, a matching but unpublished generation, and a published generation with no rows. Corrupt bytes, invalid transitions, missing objects, overflow and interruption have separate error kinds.
 
+## Quantile rank contract
+
+Ranks are always 1-based and endpoint-inclusive, the same convention used by both `target_rank` and every returned interval. `target_rank` is the rank the requested fraction maps to in the weighted population, and it always lies inside the returned closed interval.
+
+The returned `rank=low..high` interval is anchored to the chosen **value**, not to the target rank. Its lower edge is the represented weighted mass strictly below the value minus the conservative rank-error budget; its upper edge is the represented mass up to and including the value plus that budget, clamped to `1..=population`. Because a value that repeats occupies a whole block of exact ranks (`count of values < v + 1` through `count of values <= v`), the interval covers every legal rank the returned value can have in the exact data, even when duplicates are dense and the error budget is zero. `COMPARE QUANTILE` reports `satisfied` only when the exact endpoint-inclusive rank block is entirely contained in the published interval; mere overlap is a contract failure.
+
+
