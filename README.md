@@ -32,5 +32,9 @@ Each retained sample at compactor level `L` represents `2^L` rows. Compaction ad
 
 Only published generations participate in queries. Mutable and sealed generations remain invisible, superseded generations remain addressable for explicit rollups, and selectors bind the current catalog revision. A snapshot replays publication generations and verifies its checksum before becoming visible.
 
+## Resumable rollups
+
+`ROLLUP` executes its merge plan node by node and seals each finished subtree into a durable journal. If the process is interrupted, the next run with the same plan and inputs reuses every confirmed node instead of recomputing it. A sealed node is reused only when its canonical bytes, negotiated capacity, rank-error budget, and leaf set all match the current plan and input contents; changing any input invalidates exactly the nodes whose subtree contains it, and a corrupted node is recomputed from its intact children without touching independent subtrees. The journal travels inside engine snapshots (format v2; v1 snapshots still open with an empty journal), so a reopened engine finishes an interrupted rollup with the same root receipt — identical tree fingerprint, population, rank contract, and provenance — as an uninterrupted run.
+
 See [docs/protocol.md](docs/protocol.md) for the complete protocol and [samples/demo.rz](samples/demo.rz) for a replayable scenario.
 

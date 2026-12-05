@@ -5,12 +5,24 @@
 //! observer before and after externally meaningful boundaries.  The observer is
 //! a normal injection point used by applications for cancellation or durable
 //! publication and by author-side tests for deterministic interruption.
+//!
+//! [`execute_resumable`] additionally seals every finished node into a
+//! [`ResumeStore`].  A later run with the same plan and the same input
+//! contents reuses each confirmed node after checking its bytes, capacity,
+//! error budget, and leaf set against the plan, so an interrupted rollup
+//! finishes with the identical root receipt.  Changing any input invalidates
+//! exactly the nodes whose subtree contains it, and a corrupted node is
+//! recomputed from its intact children without touching independent subtrees.
+
+pub mod resume;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::codec::{crc32, encode_v2};
 use crate::error::{Error, Result};
 use crate::sketch::Sketch;
+
+pub use resume::{LeafBinding, NodeRejection, ResumeStore, SealedNode};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InputId {
@@ -106,6 +118,11 @@ pub enum MergeEvent<'a> {
         output: &'a str,
         population: u64,
     },
+    NodeResumed {
+        ordinal: usize,
+        output: &'a str,
+        population: u64,
+    },
     BeforePublish {
         root: &'a str,
     },
@@ -175,6 +192,21 @@ pub fn execute(
     inputs: &[MergeInput],
     observer: &mut dyn MergeObserver,
 ) -> Result<MergeReceipt> {
+    let mut store = ResumeStore::new();
+    execute_resumable(plan, inputs, &mut store, observer)
+}
+
+/// Execute a plan, reusing every confirmed node already sealed in `store`
+/// and sealing each newly computed node immediately.  An interruption
+/// therefore never loses a finished subtree: the next call with the same
+/// plan and the same input contents resumes those nodes and produces the
+/// identical receipt as an uninterrupted [`execute`].
+pub fn execute_resumable(
+    plan: &MergePlan,
+    inputs: &[MergeInput],
+    store: &mut ResumeStore,
+    observer: &mut dyn MergeObserver,
+) -> Result<MergeReceipt> {
     let input_map: BTreeMap<_, _> = inputs
         .iter()
         .map(|input| (input.id.stable_name(), input))
@@ -201,49 +233,109 @@ pub fn execute(
         input_count: plan.inputs.len(),
     })?;
 
-    let mut values: BTreeMap<String, Sketch> = input_map
-        .iter()
-        .map(|(name, input)| (name.clone(), input.sketch.clone()))
-        .collect();
+    let mut values: BTreeMap<String, Sketch> = BTreeMap::new();
+    let mut leaf_checksums: BTreeMap<String, u32> = BTreeMap::new();
+    let mut leaf_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, input) in &input_map {
+        let encoded = encode_v2(&input.sketch)?;
+        leaf_checksums.insert(name.clone(), envelope_checksum(&encoded));
+        leaf_sets.insert(name.clone(), BTreeSet::from([name.clone()]));
+        values.insert(name.clone(), input.sketch.clone());
+    }
+
     let mut receipts = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
         observer.observe(MergeEvent::BeforeNode {
             ordinal: step.ordinal,
             output: &step.output,
         })?;
-        let left = values
+        let left_leaves = leaf_sets
             .get(&step.left)
-            .cloned()
             .ok_or_else(|| Error::StateConflict(format!("missing left node {}", step.left)))?;
-        let right = values
+        let right_leaves = leaf_sets
             .get(&step.right)
-            .cloned()
             .ok_or_else(|| Error::StateConflict(format!("missing right node {}", step.right)))?;
-        let merged = left.merge(&right)?;
-        if merged.k() != step.target_k {
-            return Err(Error::StateConflict(format!(
-                "planned capacity {} differs from executed {}",
-                step.target_k,
-                merged.k()
-            )));
-        }
-        let encoded = encode_v2(&merged)?;
-        let checksum = u32::from_le_bytes(encoded[encoded.len() - 4..].try_into().unwrap());
+        let leaves: BTreeSet<String> = left_leaves.union(right_leaves).cloned().collect();
+        let mut bindings: Vec<LeafBinding> = leaves
+            .iter()
+            .map(|name| {
+                let input = input_map[name];
+                LeafBinding {
+                    id: input.id.clone(),
+                    content_checksum: leaf_checksums[name],
+                }
+            })
+            .collect();
+        bindings.sort();
+
+        let reused = match store.get(&plan.plan_id, &step.output) {
+            Some(node) => match node.validate(&plan.plan_id, step, &bindings) {
+                Ok(sketch) => Some((sketch, node.encoded.clone())),
+                Err(_) => None,
+            },
+            None => None,
+        };
+
+        let (value, encoded) = match reused {
+            Some((sketch, encoded)) => {
+                observer.observe(MergeEvent::NodeResumed {
+                    ordinal: step.ordinal,
+                    output: &step.output,
+                    population: sketch.count(),
+                })?;
+                (sketch, encoded)
+            }
+            None => {
+                let left = values
+                    .get(&step.left)
+                    .cloned()
+                    .ok_or_else(|| Error::StateConflict(format!("missing left node {}", step.left)))?;
+                let right = values
+                    .get(&step.right)
+                    .cloned()
+                    .ok_or_else(|| Error::StateConflict(format!("missing right node {}", step.right)))?;
+                let mut merged = left.merge(&right)?;
+                if merged.k() != step.target_k {
+                    return Err(Error::StateConflict(format!(
+                        "planned capacity {} differs from executed {}",
+                        step.target_k,
+                        merged.k()
+                    )));
+                }
+                let encoded = encode_v2(&merged)?;
+                // Normalize level order so a later resumed run holds a
+                // structurally identical sketch and receipt.
+                merged.canonicalize_levels();
+                store.insert(SealedNode {
+                    plan_id: plan.plan_id.clone(),
+                    output: step.output.clone(),
+                    left: step.left.clone(),
+                    right: step.right.clone(),
+                    target_k: step.target_k,
+                    population: merged.count(),
+                    rank_error: merged.raw_rank_error(),
+                    leaves: bindings,
+                    encoded: encoded.clone(),
+                });
+                observer.observe(MergeEvent::AfterNode {
+                    ordinal: step.ordinal,
+                    output: &step.output,
+                    population: merged.count(),
+                })?;
+                (merged, encoded)
+            }
+        };
         receipts.push(MergeNodeReceipt {
             output: step.output.clone(),
             left: step.left.clone(),
             right: step.right.clone(),
             target_k: step.target_k,
-            population: merged.count(),
-            rank_error: merged.rank_error(),
-            encoded_checksum: checksum,
+            population: value.count(),
+            rank_error: value.rank_error(),
+            encoded_checksum: envelope_checksum(&encoded),
         });
-        values.insert(step.output.clone(), merged.clone());
-        observer.observe(MergeEvent::AfterNode {
-            ordinal: step.ordinal,
-            output: &step.output,
-            population: merged.count(),
-        })?;
+        leaf_sets.insert(step.output.clone(), leaves);
+        values.insert(step.output.clone(), value);
     }
 
     observer.observe(MergeEvent::BeforePublish { root: &plan.root })?;
@@ -260,6 +352,10 @@ pub fn execute(
         nodes: receipts,
         sketch,
     })
+}
+
+fn envelope_checksum(encoded: &[u8]) -> u32 {
+    u32::from_le_bytes(encoded[encoded.len() - 4..].try_into().unwrap())
 }
 
 fn balanced_steps(
@@ -406,5 +502,132 @@ mod tests {
             execute(&plan, &inputs, &mut StopBeforePublish),
             Err(Error::Interrupted(_))
         ));
+    }
+
+    fn four_inputs() -> Vec<MergeInput> {
+        vec![
+            input("a", 1, 16, 0..500),
+            input("b", 1, 16, 1_000..1_500),
+            input("c", 1, 16, 2_000..2_500),
+            input("d", 1, 16, 3_000..3_500),
+        ]
+    }
+
+    struct StopBeforeOrdinal(usize);
+
+    impl MergeObserver for StopBeforeOrdinal {
+        fn observe(&mut self, event: MergeEvent<'_>) -> Result<()> {
+            if matches!(event, MergeEvent::BeforeNode { ordinal, .. } if ordinal == self.0) {
+                return Err(Error::Interrupted("author-controlled stop".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        computed: Vec<String>,
+        resumed: Vec<String>,
+    }
+
+    impl MergeObserver for Recorder {
+        fn observe(&mut self, event: MergeEvent<'_>) -> Result<()> {
+            match event {
+                MergeEvent::AfterNode { output, .. } => self.computed.push(output.to_string()),
+                MergeEvent::NodeResumed { output, .. } => self.resumed.push(output.to_string()),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interrupted_rollup_resumes_with_identical_receipt() {
+        let inputs = four_inputs();
+        let plan = plan(&inputs, TreeShape::Balanced).unwrap();
+        let mut store = ResumeStore::new();
+        assert!(matches!(
+            execute_resumable(&plan, &inputs, &mut store, &mut StopBeforeOrdinal(2)),
+            Err(Error::Interrupted(_))
+        ));
+        // The two completed subtrees are sealed even though the plan aborted.
+        assert_eq!(store.len(), 2);
+
+        let mut recorder = Recorder::default();
+        let resumed = execute_resumable(&plan, &inputs, &mut store, &mut recorder).unwrap();
+        assert_eq!(recorder.resumed, vec!["node-0000", "node-0001"]);
+        assert_eq!(recorder.computed, vec!["node-0002"]);
+        assert_eq!(store.len(), 3);
+
+        let uninterrupted = execute(&plan, &inputs, &mut NoopObserver).unwrap();
+        assert_eq!(resumed, uninterrupted);
+    }
+
+    #[test]
+    fn changed_input_invalidates_only_dependent_subtrees() {
+        let inputs = four_inputs();
+        let original_plan = plan(&inputs, TreeShape::Balanced).unwrap();
+        let mut store = ResumeStore::new();
+        execute_resumable(&original_plan, &inputs, &mut store, &mut NoopObserver).unwrap();
+
+        // Same identity, different content: the plan identity is unchanged,
+        // so only content binding stops the old markers from being reused.
+        let mut changed = inputs.clone();
+        changed[1] = input("b", 1, 16, 10_000..10_500);
+        let changed_plan = plan(&changed, TreeShape::Balanced).unwrap();
+        assert_eq!(changed_plan.plan_id, original_plan.plan_id);
+
+        let mut recorder = Recorder::default();
+        let receipt =
+            execute_resumable(&changed_plan, &changed, &mut store, &mut recorder).unwrap();
+        // node-0000 sees b, node-0001 does not, the root sees everything.
+        assert_eq!(recorder.computed, vec!["node-0000", "node-0002"]);
+        assert_eq!(recorder.resumed, vec!["node-0001"]);
+        assert_eq!(
+            receipt,
+            execute(&changed_plan, &changed, &mut NoopObserver).unwrap()
+        );
+    }
+
+    #[test]
+    fn corrupted_checkpoint_recomputes_only_that_node() {
+        let inputs = four_inputs();
+        let plan = plan(&inputs, TreeShape::Balanced).unwrap();
+        let mut store = ResumeStore::new();
+        execute_resumable(&plan, &inputs, &mut store, &mut NoopObserver).unwrap();
+
+        let mut broken = store.get(&plan.plan_id, "node-0001").unwrap().clone();
+        broken.encoded[20] ^= 0x01;
+        store.insert(broken);
+
+        let mut recorder = Recorder::default();
+        let receipt = execute_resumable(&plan, &inputs, &mut store, &mut recorder).unwrap();
+        // The corrupted node is recomputed from its intact leaves; every
+        // other node, including the root that depends on it, is untouched
+        // because deterministic recomputation restores the same bytes.
+        assert_eq!(recorder.computed, vec!["node-0001"]);
+        assert_eq!(recorder.resumed, vec!["node-0000", "node-0002"]);
+        assert_eq!(receipt, execute(&plan, &inputs, &mut NoopObserver).unwrap());
+    }
+
+    #[test]
+    fn different_shape_does_not_share_checkpoints() {
+        let inputs = four_inputs();
+        let balanced = plan(&inputs, TreeShape::Balanced).unwrap();
+        let left_deep = plan(&inputs, TreeShape::LeftDeep).unwrap();
+        assert_ne!(balanced.plan_id, left_deep.plan_id);
+
+        let mut store = ResumeStore::new();
+        execute_resumable(&balanced, &inputs, &mut store, &mut NoopObserver).unwrap();
+        let mut recorder = Recorder::default();
+        let receipt =
+            execute_resumable(&left_deep, &inputs, &mut store, &mut recorder).unwrap();
+        assert_eq!(recorder.computed.len(), 3);
+        assert!(recorder.resumed.is_empty());
+        assert_eq!(store.len(), 6);
+        assert_eq!(
+            receipt,
+            execute(&left_deep, &inputs, &mut NoopObserver).unwrap()
+        );
     }
 }

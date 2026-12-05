@@ -87,6 +87,13 @@ impl Sketch {
         self.rank_error.min(self.count)
     }
 
+    /// Unclamped error budget.  Merging sums the raw accumulators, so a node
+    /// reconstructed from durable bytes must restore this exact value for
+    /// downstream receipts to match an uninterrupted execution.
+    pub(crate) fn raw_rank_error(&self) -> u64 {
+        self.rank_error
+    }
+
     pub fn retained_len(&self) -> usize {
         self.levels.iter().map(Vec::len).sum()
     }
@@ -301,6 +308,15 @@ impl Sketch {
             self.compactions.push(0);
         }
         Ok(())
+    }
+
+    /// Sort every retained level in place.  The v2 codec canonicalizes level
+    /// order on encode, so this makes an in-memory sketch structurally
+    /// identical to its durable form without changing any query result.
+    pub(crate) fn canonicalize_levels(&mut self) {
+        for level in &mut self.levels {
+            level.sort_unstable();
+        }
     }
 
     pub(crate) fn raw_levels(&self) -> &[Vec<i64>] {

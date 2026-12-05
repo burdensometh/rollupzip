@@ -20,3 +20,5 @@ Tokens are separated by spaces. Double quotes preserve spaces and backslash esca
 
 An empty query distinguishes no matching partition, a matching but unpublished generation, and a published generation with no rows. Corrupt bytes, invalid transitions, missing objects, overflow and interruption have separate error kinds.
 
+`ROLLUP` seals every completed merge node into a resumable journal bound to the plan identity and the input contents. Repeating a rollup with the same plan and inputs resumes the confirmed nodes and yields the identical root receipt; changing any input invalidates only the nodes that depend on it, and a corrupted node is recomputed without disturbing independent subtrees. Snapshots carry the journal (version 2, one checksummed record per node); version 1 snapshots open with an empty journal.
+

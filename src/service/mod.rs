@@ -9,12 +9,16 @@ use crate::catalog::{
 };
 use crate::codec::crc32;
 use crate::error::{Error, Result};
-use crate::merge::{self, MergeReceipt, NoopObserver, TreeShape};
+use crate::merge::{
+    self, InputId, LeafBinding, MergeObserver, MergeReceipt, NoopObserver, ResumeStore,
+    SealedNode, TreeShape,
+};
 use crate::query::{self, QueryOutcome, Selector};
 use crate::reference::{Comparison, ContractStatus, ExactStore};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"RZS1";
-const SNAPSHOT_VERSION: u16 = 1;
+const SNAPSHOT_VERSION_V1: u16 = 1;
+const SNAPSHOT_VERSION: u16 = 2;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub struct CdfCompareReceipt {
 pub struct Engine {
     catalog: Catalog,
     reference: ExactStore,
+    rollup_journal: ResumeStore,
 }
 
 impl Default for Engine {
@@ -70,6 +75,7 @@ impl Engine {
         Self {
             catalog: Catalog::new(),
             reference: ExactStore::new(),
+            rollup_journal: ResumeStore::new(),
         }
     }
 
@@ -79,6 +85,12 @@ impl Engine {
 
     pub fn reference(&self) -> &ExactStore {
         &self.reference
+    }
+
+    /// Confirmed rollup nodes from earlier plans.  The journal travels with
+    /// snapshots so an interrupted rollup can resume after a reopen.
+    pub fn rollup_journal(&self) -> &ResumeStore {
+        &self.rollup_journal
     }
 
     pub fn create_partition(
@@ -178,10 +190,23 @@ impl Engine {
         })
     }
 
-    pub fn rollup(&self, ids: &[GenerationId], shape: TreeShape) -> Result<MergeReceipt> {
+    pub fn rollup(&mut self, ids: &[GenerationId], shape: TreeShape) -> Result<MergeReceipt> {
+        self.rollup_with_observer(ids, shape, &mut NoopObserver)
+    }
+
+    /// Execute a rollup, sealing each finished node into the durable journal.
+    /// If the observer interrupts the plan, every confirmed node stays
+    /// sealed; a later call with the same plan and inputs resumes them and
+    /// the root receipt is identical to an uninterrupted execution.
+    pub fn rollup_with_observer(
+        &mut self,
+        ids: &[GenerationId],
+        shape: TreeShape,
+        observer: &mut dyn MergeObserver,
+    ) -> Result<MergeReceipt> {
         let inputs = self.catalog.merge_inputs(ids)?;
         let plan = merge::plan(&inputs, shape)?;
-        merge::execute(&plan, &inputs, &mut NoopObserver)
+        merge::execute_resumable(&plan, &inputs, &mut self.rollup_journal, observer)
     }
 
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>> {
@@ -238,6 +263,32 @@ impl Engine {
                 writer.i64(*value);
             }
         }
+        // The rollup journal is a cache of confirmed merge nodes.  Each
+        // record is length-prefixed and individually checksummed so one
+        // corrupted node is dropped without condemning the others.
+        writer.u32(to_u32(self.rollup_journal.len(), "journal records")?);
+        for node in self.rollup_journal.iter() {
+            let mut record = Writer::new();
+            record.string(&node.plan_id)?;
+            record.string(&node.output)?;
+            record.string(&node.left)?;
+            record.string(&node.right)?;
+            record.u32(to_u32(node.target_k, "journal capacity")?);
+            record.u64(node.population);
+            record.u64(node.rank_error);
+            record.u32(to_u32(node.leaves.len(), "journal leaves")?);
+            for leaf in &node.leaves {
+                record.string(&leaf.id.partition)?;
+                record.u64(leaf.id.generation);
+                record.u32(leaf.content_checksum);
+            }
+            record.u32(to_u32(node.encoded.len(), "journal node bytes")?);
+            record.bytes(&node.encoded);
+            let payload = record.finish();
+            writer.u32(to_u32(payload.len(), "journal record")?);
+            writer.bytes(&payload);
+            writer.u32(crc32(&payload));
+        }
         finish_snapshot(writer.finish())
     }
 
@@ -245,7 +296,7 @@ impl Engine {
         let payload = open_snapshot(bytes)?;
         let mut reader = Reader::new(payload);
         let version = reader.u16()?;
-        if version != SNAPSHOT_VERSION {
+        if version != SNAPSHOT_VERSION_V1 && version != SNAPSHOT_VERSION {
             return Err(Error::UnsupportedVersion(version));
         }
         let declared_revision = reader.u64()?;
@@ -296,6 +347,24 @@ impl Engine {
                 values,
             });
         }
+        let mut rollup_journal = ResumeStore::new();
+        if version >= 2 {
+            let record_count = reader.u32()? as usize;
+            for _ in 0..record_count {
+                let record_len = reader.u32()? as usize;
+                let record_payload = reader.take_bytes(record_len)?.to_vec();
+                let declared = reader.u32()?;
+                // A journal record is only a checkpoint: a corrupted one is
+                // dropped so exactly its node (and nothing else) is
+                // recomputed on the next rollup.
+                if crc32(&record_payload) != declared {
+                    continue;
+                }
+                if let Ok(node) = parse_journal_record(&record_payload) {
+                    rollup_journal.insert(node);
+                }
+            }
+        }
         if !reader.is_empty() {
             return Err(Error::CorruptData("trailing snapshot payload".into()));
         }
@@ -338,6 +407,7 @@ impl Engine {
                 )));
             }
         }
+        engine.rollup_journal = rollup_journal;
         Ok(engine)
     }
 
@@ -413,6 +483,51 @@ fn open_snapshot(bytes: &[u8]) -> Result<&[u8]> {
     Ok(payload)
 }
 
+fn parse_journal_record(payload: &[u8]) -> Result<SealedNode> {
+    let mut reader = Reader::new(payload);
+    let plan_id = reader.string()?;
+    let output = reader.string()?;
+    let left = reader.string()?;
+    let right = reader.string()?;
+    let target_k = reader.u32()? as usize;
+    let population = reader.u64()?;
+    let rank_error = reader.u64()?;
+    let leaf_count = reader.u32()? as usize;
+    let mut leaves = Vec::with_capacity(leaf_count.min(64));
+    for _ in 0..leaf_count {
+        let partition = reader.string()?;
+        let generation = reader.u64()?;
+        let content_checksum = reader.u32()?;
+        let id = InputId::new(partition, generation)?;
+        leaves.push(LeafBinding {
+            id,
+            content_checksum,
+        });
+    }
+    if leaves.windows(2).any(|pair| pair[0].id >= pair[1].id) {
+        return Err(Error::CorruptData("journal leaves are not canonical".into()));
+    }
+    let encoded_len = reader.u32()? as usize;
+    let encoded = reader.take_bytes(encoded_len)?.to_vec();
+    if !reader.is_empty() {
+        return Err(Error::CorruptData("trailing journal record payload".into()));
+    }
+    let node = SealedNode {
+        plan_id,
+        output,
+        left,
+        right,
+        target_k,
+        population,
+        rank_error,
+        leaves,
+        encoded,
+    };
+    node.verify()
+        .map_err(|_| Error::CorruptData("journal record failed self-check".into()))?;
+    Ok(node)
+}
+
 fn to_u32(value: usize, label: &'static str) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::Overflow(label))
 }
@@ -456,6 +571,10 @@ impl Writer {
         Ok(())
     }
 
+    fn bytes(&mut self, value: &[u8]) {
+        self.bytes.extend_from_slice(value);
+    }
+
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
@@ -485,6 +604,15 @@ impl<'a> Reader<'a> {
         }
         let result = self.bytes[self.cursor..self.cursor + N].try_into().unwrap();
         self.cursor += N;
+        Ok(result)
+    }
+
+    fn take_bytes(&mut self, count: usize) -> Result<&'a [u8]> {
+        if self.remaining() < count {
+            return Err(Error::CorruptData("unexpected end of snapshot".into()));
+        }
+        let result = &self.bytes[self.cursor..self.cursor + count];
+        self.cursor += count;
         Ok(result)
     }
 
@@ -574,7 +702,7 @@ mod tests {
 
     #[test]
     fn rollup_binds_published_generations() {
-        let engine = populated_engine();
+        let mut engine = populated_engine();
         let ids = vec![
             GenerationId::new("a", 1).unwrap(),
             GenerationId::new("b", 1).unwrap(),
@@ -582,5 +710,190 @@ mod tests {
         let receipt = engine.rollup(&ids, TreeShape::Balanced).unwrap();
         assert_eq!(receipt.sketch.count(), 400);
         assert_eq!(receipt.input_ids.len(), 2);
+    }
+
+    fn four_partition_engine() -> Engine {
+        let mut engine = Engine::new();
+        for (name, start) in [("a", 0), ("b", 1_000), ("c", 2_000), ("d", 3_000)] {
+            let id = GenerationId::new(name, 1).unwrap();
+            engine
+                .create_partition(id.clone(), 16, Dimensions::new(), 1)
+                .unwrap();
+            engine
+                .ingest(&id, &(start..start + 500).collect::<Vec<_>>())
+                .unwrap();
+            engine.seal(&id).unwrap();
+            engine.publish(&id).unwrap();
+        }
+        engine
+    }
+
+    fn four_ids() -> Vec<GenerationId> {
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| GenerationId::new(*name, 1).unwrap())
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct ResumeCounter {
+        computed: usize,
+        resumed: usize,
+    }
+
+    impl merge::MergeObserver for ResumeCounter {
+        fn observe(&mut self, event: merge::MergeEvent<'_>) -> Result<()> {
+            match event {
+                merge::MergeEvent::AfterNode { .. } => self.computed += 1,
+                merge::MergeEvent::NodeResumed { .. } => self.resumed += 1,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct InterruptAfterFirstNode;
+
+    impl merge::MergeObserver for InterruptAfterFirstNode {
+        fn observe(&mut self, event: merge::MergeEvent<'_>) -> Result<()> {
+            if matches!(event, merge::MergeEvent::AfterNode { ordinal: 0, .. }) {
+                return Err(Error::Interrupted("author-controlled stop".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rollup_journal_survives_snapshot_reopen() {
+        let mut engine = four_partition_engine();
+        let receipt = engine.rollup(&four_ids(), TreeShape::Balanced).unwrap();
+        assert_eq!(engine.rollup_journal().len(), 3);
+
+        let bytes = engine.snapshot_bytes().unwrap();
+        let mut reopened = Engine::from_snapshot_bytes(&bytes).unwrap();
+        assert_eq!(reopened.rollup_journal(), engine.rollup_journal());
+
+        // Every node is confirmed, so the repeated rollup is a pure resume
+        // and yields the identical root receipt.
+        let mut counter = ResumeCounter::default();
+        let replayed = reopened
+            .rollup_with_observer(&four_ids(), TreeShape::Balanced, &mut counter)
+            .unwrap();
+        assert_eq!(counter.resumed, 3);
+        assert_eq!(counter.computed, 0);
+        assert_eq!(replayed, receipt);
+
+        // Population, rank contract, and provenance match the uninterrupted
+        // execution exactly.
+        let mut reference = four_partition_engine();
+        let expected = reference.rollup(&four_ids(), TreeShape::Balanced).unwrap();
+        // The workload is large enough that the raw error budget exceeds the
+        // clamped one, so this comparison proves the raw budget survived the
+        // checkpoint round trip instead of collapsing to the clamped value
+        // stored in the encoded bytes.
+        assert!(expected.sketch.raw_rank_error() > expected.sketch.count());
+        assert_eq!(replayed, expected);
+        assert_eq!(replayed.sketch.count(), 2_000);
+        assert_eq!(replayed.input_ids, expected.input_ids);
+        let comparison = reopened
+            .compare_quantile(&Selector::new(), 0.5)
+            .unwrap();
+        assert_eq!(comparison.comparison.status, ContractStatus::Satisfied);
+    }
+
+    #[test]
+    fn interrupted_rollup_resumes_after_reopen() {
+        let mut engine = four_partition_engine();
+        let interrupted = engine.rollup_with_observer(
+            &four_ids(),
+            TreeShape::Balanced,
+            &mut InterruptAfterFirstNode,
+        );
+        assert!(matches!(interrupted, Err(Error::Interrupted(_))));
+        // The finished subtree is sealed even though the plan aborted.
+        assert_eq!(engine.rollup_journal().len(), 1);
+
+        let bytes = engine.snapshot_bytes().unwrap();
+        let mut reopened = Engine::from_snapshot_bytes(&bytes).unwrap();
+        assert_eq!(reopened.rollup_journal().len(), 1);
+
+        let mut counter = ResumeCounter::default();
+        let receipt = reopened
+            .rollup_with_observer(&four_ids(), TreeShape::Balanced, &mut counter)
+            .unwrap();
+        assert_eq!(counter.resumed, 1);
+        assert_eq!(counter.computed, 2);
+
+        let mut reference = four_partition_engine();
+        let expected = reference.rollup(&four_ids(), TreeShape::Balanced).unwrap();
+        assert_eq!(receipt, expected);
+    }
+
+    #[test]
+    fn corrupted_journal_record_is_dropped_and_recomputed() {
+        let mut engine = four_partition_engine();
+        let expected = engine.rollup(&four_ids(), TreeShape::Balanced).unwrap();
+        assert_eq!(engine.rollup_journal().len(), 3);
+
+        // Corrupt one node's sealed bytes in memory; the snapshot then
+        // carries the corrupted record with a matching envelope checksum, so
+        // only the per-record checksum can isolate it on open.
+        let mut broken = engine
+            .rollup_journal
+            .iter()
+            .find(|node| node.output == "node-0001")
+            .unwrap()
+            .clone();
+        broken.encoded[20] ^= 0x01;
+        engine.rollup_journal.insert(broken);
+
+        let bytes = engine.snapshot_bytes().unwrap();
+        let mut reopened = Engine::from_snapshot_bytes(&bytes).unwrap();
+        assert_eq!(reopened.rollup_journal().len(), 2);
+
+        let mut counter = ResumeCounter::default();
+        let receipt = reopened
+            .rollup_with_observer(&four_ids(), TreeShape::Balanced, &mut counter)
+            .unwrap();
+        // Exactly the corrupted node is recomputed; independent subtrees and
+        // the dependent root (restored to identical bytes) are reused.
+        assert_eq!(counter.computed, 1);
+        assert_eq!(counter.resumed, 2);
+        assert_eq!(receipt, expected);
+    }
+
+    #[test]
+    fn v1_snapshots_open_with_empty_journal() {
+        let mut writer = Writer::new();
+        writer.u16(SNAPSHOT_VERSION_V1);
+        writer.u64(1);
+        writer.u32(1);
+        writer.string("p").unwrap();
+        writer.u64(1);
+        writer.u32(16);
+        writer.u32(1);
+        writer.u8(2);
+        writer.u16(0);
+        writer.u64(3);
+        for value in [1, 2, 3] {
+            writer.i64(value);
+        }
+        let bytes = finish_snapshot(writer.finish()).unwrap();
+        let engine = Engine::from_snapshot_bytes(&bytes).unwrap();
+        assert_eq!(engine.catalog().revision(), 1);
+        assert!(engine.rollup_journal().is_empty());
+    }
+
+    #[test]
+    fn journal_region_corruption_fails_the_envelope() {
+        let mut engine = four_partition_engine();
+        engine.rollup(&four_ids(), TreeShape::Balanced).unwrap();
+        let mut bytes = engine.snapshot_bytes().unwrap();
+        let tail = bytes.len() - 5;
+        bytes[tail] ^= 0x01;
+        assert!(matches!(
+            Engine::from_snapshot_bytes(&bytes),
+            Err(Error::CorruptData(_))
+        ));
     }
 }

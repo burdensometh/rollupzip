@@ -232,7 +232,7 @@ fn command_compare(engine: &Engine, fields: &[String]) -> Result<String> {
     }
 }
 
-fn command_rollup(engine: &Engine, fields: &[String]) -> Result<String> {
+fn command_rollup(engine: &mut Engine, fields: &[String]) -> Result<String> {
     if fields.len() < 3 || fields.len() % 2 == 0 {
         return Err(Error::InvalidInput(
             "ROLLUP requires BALANCED|LEFT partition generation [partition generation ...]".into(),
@@ -495,5 +495,22 @@ mod tests {
         dispatch(&mut engine, "PUBLISH west 1").unwrap();
         let output = dispatch(&mut engine, "COMPARE QUANTILE 0.5 region=west").unwrap();
         assert!(output.contains("status=satisfied"));
+    }
+
+    #[test]
+    fn rollup_receipt_is_identical_when_resumed() {
+        let mut engine = Engine::new();
+        for (name, values) in [("a", "1,2,3,4,5,6,7,8,9"), ("b", "10,11,12,13,14,15,16,17")] {
+            dispatch(&mut engine, &format!("CREATE {name} 1 8 1")).unwrap();
+            dispatch(&mut engine, &format!("ADD {name} 1 {values}")).unwrap();
+            dispatch(&mut engine, &format!("SEAL {name} 1")).unwrap();
+            dispatch(&mut engine, &format!("PUBLISH {name} 1")).unwrap();
+        }
+        let first = dispatch(&mut engine, "ROLLUP BALANCED a 1 b 1").unwrap();
+        // The second run resumes the confirmed node from the journal; the
+        // receipt must be byte-identical.
+        let second = dispatch(&mut engine, "ROLLUP BALANCED a 1 b 1").unwrap();
+        assert_eq!(first, second);
+        assert!(first.contains("action=rollup"));
     }
 }
